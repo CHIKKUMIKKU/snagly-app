@@ -190,7 +190,7 @@ class VideoExtractor(
 
         // 3. Background WebView Sniffer (handles JS players, XHR/fetch HLS playlists, Cloudflare/cookies, Referer headers)
         val hasStrongStatic = discovered.any {
-            it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH || it.fromPlayer
+            it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH
         }
         if (context != null && (!hasStrongStatic || discovered.isEmpty())) {
             onStage?.invoke("Running background player detector...")
@@ -239,7 +239,7 @@ class VideoExtractor(
                         hintHeight = cand.hintHeight,
                         headers = hdrs,
                         titleHint = pageTitle ?: fallbackTitle,
-                        probeSiblingTiers = cand.kind == MediaStreamKind.MP4 && uniqueCandidates.count { it.kind == MediaStreamKind.MP4 } <= 1
+                        probeSiblingTiers = cand.kind == MediaStreamKind.MP4
                     )
                 }
             }.awaitAll().filterNotNull()
@@ -312,7 +312,7 @@ class VideoExtractor(
                         hintHeight = cand.hintHeight,
                         headers = hdrs,
                         titleHint = fallbackTitle,
-                        probeSiblingTiers = cand.kind == MediaStreamKind.MP4 && unique.count { it.kind == MediaStreamKind.MP4 } <= 1
+                        probeSiblingTiers = cand.kind == MediaStreamKind.MP4
                     )
                 }
             }.awaitAll().filterNotNull()
@@ -496,10 +496,13 @@ class VideoExtractor(
             }
         }
 
-        val finalHeight = Mp4BoxProbe.snapTier(if (detectedH > 0) detectedH else 720)
+        // Header boxes not readable from head/tail: ask Android's own media reader
+        if (detectedH <= 0) detectedH = retrieverHeight(actualUrl, headers)
+        // Never invent a resolution when it is unknown
+        val finalHeight = if (detectedH > 0) Mp4BoxProbe.snapTier(detectedH) else 0
         val primaryOpt = VideoQualityOption(
             id = "mp4_${finalHeight}",
-            label = if (detectedH > 0) Mp4BoxProbe.labelForHeight(finalHeight) else "MP4",
+            label = if (detectedH > 0) Mp4BoxProbe.labelForHeight(finalHeight) else "MP4 (unknown quality)",
             height = finalHeight,
             streamUrl = actualUrl,
             kind = MediaStreamKind.MP4,
@@ -514,7 +517,7 @@ class VideoExtractor(
 
         // Probe sibling resolution URLs (e.g., _720p.mp4 -> _1080p.mp4 / _480p.mp4 / _360p.mp4)
         if (probeSiblings) {
-            val siblingUrls = buildSiblingMp4Urls(actualUrl, finalHeight)
+            val siblingUrls = buildSiblingMp4Urls(actualUrl, finalHeight).filter { it.second != actualUrl }
             if (siblingUrls.isNotEmpty()) {
                 val probedSiblings = coroutineScope {
                     siblingUrls.map { (tier, sibUrl) ->
@@ -584,6 +587,24 @@ class VideoExtractor(
         )
     }
 
+    private fun retrieverHeight(url: String, headers: RequestHeaders): Int {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            val map = HashMap<String, String>()
+            map["User-Agent"] = headers.userAgent
+            headers.referer?.let { map["Referer"] = it }
+            headers.cookies?.let { map["Cookie"] = it }
+            retriever.setDataSource(url, map)
+            val w = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            minOf(w, h)
+        } catch (e: Exception) {
+            0
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     private fun buildSiblingMp4Urls(url: String, existingTier: Int): List<Pair<Int, String>> {
         val tiers = listOf(2160, 1440, 1080, 720, 480, 360)
         val match = Regex("""(?<![0-9])(2160|1440|1080|720|480|360|240)(p?)(?![0-9])""", RegexOption.IGNORE_CASE)
@@ -604,7 +625,7 @@ class VideoExtractor(
                     .thenByDescending { it.bitrateBps }
                     .thenByDescending { it.estimatedBytes }
             )
-            .distinctBy { "${it.label}_${it.kind}" }
+            .distinctBy { if (it.height <= 0) it.streamUrl else "${it.label}_${it.kind}" }
 
         val bestAudio = infos.flatMap { it.qualities }.firstOrNull { it.isAudioOnly }
             ?: videoOpts.firstOrNull()?.let { top ->
