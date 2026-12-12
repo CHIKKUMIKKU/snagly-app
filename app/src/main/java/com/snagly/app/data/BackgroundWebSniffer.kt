@@ -456,7 +456,7 @@ object BackgroundWebSniffer {
      * Port of Snagly extension's MAIN-world fetch + XHR + HTMLMediaElement hooks.
      * Captures extensionless #EXTM3U / <MPD> manifests, packed player JSON configs, and <video> src changes.
      */
-    const val INJECT_HOOK_JS: String = """
+    val INJECT_HOOK_JS: String = """
         (function() {
           try {
             if (window.__snaglyHooked) return;
@@ -584,7 +584,7 @@ object BackgroundWebSniffer {
     /**
      * Port of Snagly extension's pageProbe + ad/pre-roll skipper + jwplayer/videojs + iframe harvester.
      */
-    const val PROBE_DOM_JS: String = """
+    val PROBE_DOM_JS: String = """
         (function() {
           try {
             var ogTitle = '';
