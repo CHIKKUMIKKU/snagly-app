@@ -210,12 +210,7 @@ object BackgroundWebSniffer {
                     }
 
                     if (!skipExtRegex.containsMatchIn(url) && !BlockedSites.isAdOrPreviewUrl(url)) {
-                        val accept = req.requestHeaders["Accept"]?.lowercase().orEmpty()
-                        val kind = classifyUrlKind(url) ?: when {
-                            accept.contains("mpegurl") -> MediaStreamKind.HLS
-                            accept.contains("dash+xml") -> MediaStreamKind.DASH
-                            else -> null
-                        }
+                        val kind = classifyRequest(url, req.requestHeaders)
                         if (kind != null) {
                             val ref = req.requestHeaders["Referer"] ?: req.requestHeaders["referer"]
                             val orig = req.requestHeaders["Origin"] ?: req.requestHeaders["origin"]
@@ -277,6 +272,30 @@ object BackgroundWebSniffer {
                 webView.destroy()
             }
         }
+    }
+
+    /**
+     * Classifies a network request as media. Besides the file extension it also looks at the Accept
+     * header and the initial "Range: bytes=0-" request every <video>/<audio> element sends, so
+     * streams served from extension-less URLs (e.g. /stream/123, /videoplayback?...) are caught too.
+     * Real content-type verification happens later in VideoExtractor.
+     */
+    fun classifyRequest(url: String, headers: Map<String, String>?): MediaStreamKind? {
+        classifyUrlKind(url)?.let { return it }
+        val h = headers.orEmpty()
+        val accept = h.entries.firstOrNull { it.key.equals("Accept", true) }?.value.orEmpty().lowercase()
+        if (accept.contains("mpegurl")) return MediaStreamKind.HLS
+        if (accept.contains("dash+xml")) return MediaStreamKind.DASH
+        if (skipExtRegex.containsMatchIn(url)) return null
+        val lower = url.lowercase()
+        if (lower.contains("mime=video") || lower.contains("/videoplayback") || lower.contains("video%2fmp4")) {
+            return MediaStreamKind.MP4
+        }
+        val range = h.entries.firstOrNull { it.key.equals("Range", true) }?.value.orEmpty().replace(" ", "").lowercase()
+        if (range.startsWith("bytes=0-") && !accept.contains("image/") && !accept.contains("text/")) {
+            return MediaStreamKind.MP4
+        }
+        return null
     }
 
     fun classifyUrlKind(url: String): MediaStreamKind? {
