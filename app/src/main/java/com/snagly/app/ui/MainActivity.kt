@@ -32,7 +32,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.util.UnstableApi
 import com.snagly.app.ui.components.AdaptiveBannerAd
 import com.snagly.app.ui.screens.DownloadsScreen
 import com.snagly.app.ui.screens.HomePermissionsScreen
@@ -42,7 +41,6 @@ import com.snagly.app.util.PermissionsHelper
 import com.snagly.app.viewmodel.MainViewModel
 import com.snagly.app.viewmodel.TrimmerViewModel
 
-@UnstableApi
 class MainActivity : ComponentActivity() {
 
     private val mainViewModel: MainViewModel by viewModels()
@@ -61,7 +59,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@UnstableApi
 @Composable
 private fun SnaglyMainApp(
     mainViewModel: MainViewModel,

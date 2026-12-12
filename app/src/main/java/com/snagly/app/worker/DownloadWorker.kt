@@ -26,7 +26,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-@UnstableApi
+@OptIn(UnstableApi::class)
 class DownloadWorker(
     appContext: Context,
     params: WorkerParameters

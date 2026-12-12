@@ -26,7 +26,7 @@ import kotlin.coroutines.resumeWithException
 /**
  * On-device start/end video trimmer powered by AndroidX Media3 Transformer.
  */
-@UnstableApi
+@OptIn(UnstableApi::class)
 class VideoTrimmerManager(private val context: Context) {
 
     suspend fun trimVideoToMediaStore(

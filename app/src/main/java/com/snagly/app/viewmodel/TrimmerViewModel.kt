@@ -22,7 +22,7 @@ data class TrimmerUiState(
     val error: String? = null
 )
 
-@UnstableApi
+@OptIn(UnstableApi::class)
 class TrimmerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val trimmer = VideoTrimmerManager(application)

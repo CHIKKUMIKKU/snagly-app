@@ -12,6 +12,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -149,7 +150,8 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val inflater = LayoutInflater.from(this)
+        val themedContext = ContextThemeWrapper(this, R.style.Theme_Snagly)
+        val inflater = LayoutInflater.from(themedContext)
         bubbleView = inflater.inflate(R.layout.layout_floating_bubble, null)
         floatingTabView = inflater.inflate(R.layout.layout_floating_tab, null)
 
