@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object BackgroundWebSniffer {
 
-    const val DEFAULT_USER_AGENT =
+    val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     data class SniffedStream(
@@ -392,7 +392,7 @@ object BackgroundWebSniffer {
     /**
      * Port of Snagly extension's pageProbe + auto-play / playerConfig / resource entries extractor.
      */
-    const val PROBE_DOM_JS: String = """
+    val PROBE_DOM_JS: String = """
         (function() {
           try {
             var ogTitle = '';
