@@ -3,6 +3,7 @@ package com.snagly.app.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -72,7 +73,6 @@ import com.snagly.app.domain.FetchedVideoInfo
 import com.snagly.app.domain.MediaStreamKind
 import com.snagly.app.domain.Mp4BoxProbe
 import com.snagly.app.domain.VideoQualityOption
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 
@@ -121,12 +121,24 @@ fun BrowserScreen(
 
     fun recordStream(stream: BackgroundWebSniffer.SniffedStream) {
         if (BlockedSites.matchUrl(stream.url) != null ||
+            BlockedSites.isAdNetworkHost(stream.url) ||
             BlockedSites.isAdOrPreviewUrl(stream.url) ||
             BlockedSites.isDrmUrl(stream.url)
         ) return
+        if (stream.durationSec in 1L..45L && stream.kind == MediaStreamKind.MP4 && !stream.isMainPlayer) {
+            return
+        }
         scope.launch {
-            if (capturedStreams.none { it.url == stream.url }) {
+            val idx = capturedStreams.indexOfFirst { it.url == stream.url }
+            if (idx == -1) {
                 capturedStreams.add(stream)
+            } else {
+                val prev = capturedStreams[idx]
+                capturedStreams[idx] = prev.copy(
+                    hintHeight = maxOf(prev.hintHeight, stream.hintHeight),
+                    durationSec = maxOf(prev.durationSec, stream.durationSec),
+                    isMainPlayer = prev.isMainPlayer || stream.isMainPlayer
+                )
             }
         }
     }
@@ -149,6 +161,7 @@ fun BrowserScreen(
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 builtInZoomControls = true
                 displayZoomControls = false
+                setSupportMultipleWindows(true)
                 userAgentString = BackgroundWebSniffer.DEFAULT_USER_AGENT
             }
 
@@ -164,16 +177,20 @@ fun BrowserScreen(
                                 val obj = arr.optJSONObject(i) ?: continue
                                 val u = obj.optString("url")
                                 if (!u.startsWith("http", true)) continue
-                                val kind = when (obj.optString("kind").lowercase()) {
+                                val forced = when (obj.optString("kind").lowercase()) {
                                     "hls" -> MediaStreamKind.HLS
                                     "dash" -> MediaStreamKind.DASH
                                     "mp4" -> MediaStreamKind.MP4
-                                    else -> BackgroundWebSniffer.classifyUrlKind(u)
-                                } ?: continue
+                                    else -> null
+                                }
+                                val directKind = forced ?: BackgroundWebSniffer.classifyUrlKind(u)
+                                val isExtless = directKind == null && BackgroundWebSniffer.isPotentialStreamEndpoint(u)
+                                if (directKind == null && !isExtless) continue
+
                                 recordStream(
                                     BackgroundWebSniffer.SniffedStream(
                                         url = u,
-                                        kind = kind,
+                                        kind = directKind ?: MediaStreamKind.HLS,
                                         hintHeight = obj.optInt("h", 0).takeIf { it > 0 }
                                             ?: Mp4BoxProbe.inferResFromText(u),
                                         durationSec = obj.optLong("dur", 0L),
@@ -181,7 +198,9 @@ fun BrowserScreen(
                                         origin = originOf(ref),
                                         userAgent = BackgroundWebSniffer.DEFAULT_USER_AGENT,
                                         cookies = cookies,
-                                        fromPlayer = obj.optBoolean("fromPlayer", false)
+                                        fromPlayer = obj.optBoolean("fromPlayer", false),
+                                        isMainPlayer = obj.optBoolean("isMain", false),
+                                        isExtensionlessEndpoint = isExtless
                                     )
                                 )
                             }
@@ -195,11 +214,23 @@ fun BrowserScreen(
                             if (!thumb.isNullOrBlank() && thumb.startsWith("http", true)) pageThumb = thumb.trim()
                         }
                     }
+
+                    @JavascriptInterface
+                    fun onIframes(jsonArrayStr: String) {
+                        // Handled automatically by VideoExtractor / BackgroundWebSniffer when resolving embeds
+                    }
                 },
                 "SnaglyAndroid"
             )
 
             webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean = false
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     pageProgress = newProgress
                     isLoadingPage = newProgress in 1..99
@@ -214,6 +245,10 @@ fun BrowserScreen(
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url?.toString().orEmpty()
                     if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
+                        return true
+                    }
+                    // Block popunder / ad network redirects silently so user stays on streaming page
+                    if (BlockedSites.isAdNetworkHost(target) || BlockedSites.isAdOrPreviewUrl(target)) {
                         return true
                     }
                     val safety = BlockedSites.evaluate(target)
@@ -250,53 +285,49 @@ fun BrowserScreen(
                     view?.evaluateJavascript(BackgroundWebSniffer.PROBE_DOM_JS, null)
                 }
 
-                override fun onLoadResource(view: WebView?, url: String?) {
-                    val u = url.orEmpty()
-                    if (!u.startsWith("http", true)) return
-                    val kind = BackgroundWebSniffer.classifyUrlKind(u) ?: return
-                    val ref = currentPageUrl
-                    recordStream(
-                        BackgroundWebSniffer.SniffedStream(
-                            url = u,
-                            kind = kind,
-                            hintHeight = Mp4BoxProbe.inferResFromText(u),
-                            referer = ref,
-                            origin = originOf(ref),
-                            userAgent = BackgroundWebSniffer.DEFAULT_USER_AGENT,
-                            cookies = runCatching { CookieManager.getInstance().getCookie(u) }.getOrNull(),
-                            fromPlayer = true
-                        )
-                    )
-                }
-
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
                     val req = request ?: return null
                     val url = req.url?.toString().orEmpty()
-                    if (url.isBlank() || BlockedSites.matchUrl(url) != null || BlockedSites.isAdOrPreviewUrl(url)) {
+                    if (url.isBlank()) return null
+
+                    if (BlockedSites.isAdNetworkHost(url) || BlockedSites.isAdOrPreviewUrl(url)) {
+                        return BackgroundWebSniffer.emptyBlockedResponse()
+                    }
+                    if (BlockedSites.matchUrl(url) != null || BlockedSites.isDrmUrl(url)) {
                         return null
                     }
-                    val kind = BackgroundWebSniffer.classifyRequest(url, req.requestHeaders)
-                    if (kind != null) {
-                        val ref = req.requestHeaders["Referer"] ?: req.requestHeaders["referer"] ?: currentPageUrl
-                        val orig = req.requestHeaders["Origin"] ?: req.requestHeaders["origin"] ?: originOf(ref)
-                        val ua = req.requestHeaders["User-Agent"] ?: req.requestHeaders["user-agent"]
-                        val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-                            ?: runCatching { CookieManager.getInstance().getCookie(ref) }.getOrNull()
-                        recordStream(
-                            BackgroundWebSniffer.SniffedStream(
-                                url = url,
-                                kind = kind,
-                                hintHeight = Mp4BoxProbe.inferResFromText(url),
-                                referer = ref,
-                                origin = orig,
-                                userAgent = ua,
-                                cookies = cookies,
-                                fromPlayer = true
+                    if (!BackgroundWebSniffer.skipExtRegex.containsMatchIn(url)) {
+                        val accept = req.requestHeaders["Accept"]?.lowercase().orEmpty()
+                        val directKind = BackgroundWebSniffer.classifyUrlKind(url) ?: when {
+                            accept.contains("mpegurl") -> MediaStreamKind.HLS
+                            accept.contains("dash+xml") -> MediaStreamKind.DASH
+                            else -> null
+                        }
+                        val isExtless = directKind == null && BackgroundWebSniffer.isPotentialStreamEndpoint(url)
+                        if (directKind != null || isExtless) {
+                            val ref = req.requestHeaders["Referer"] ?: req.requestHeaders["referer"] ?: currentPageUrl
+                            val orig = req.requestHeaders["Origin"] ?: req.requestHeaders["origin"] ?: originOf(ref)
+                            val ua = req.requestHeaders["User-Agent"] ?: req.requestHeaders["user-agent"]
+                            val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                                ?: runCatching { CookieManager.getInstance().getCookie(ref) }.getOrNull()
+                            recordStream(
+                                BackgroundWebSniffer.SniffedStream(
+                                    url = url,
+                                    kind = directKind ?: MediaStreamKind.HLS,
+                                    hintHeight = Mp4BoxProbe.inferResFromText(url),
+                                    referer = ref,
+                                    origin = orig,
+                                    userAgent = ua,
+                                    cookies = cookies,
+                                    fromPlayer = true,
+                                    isMainPlayer = directKind == MediaStreamKind.HLS || directKind == MediaStreamKind.DASH,
+                                    isExtensionlessEndpoint = isExtless
+                                )
                             )
-                        )
+                        }
                     }
                     return null
                 }
@@ -345,8 +376,6 @@ fun BrowserScreen(
         queuedNotice = null
         sheetStage = "Checking ${capturedStreams.size} detected stream(s)..."
         scope.launch {
-            // Give the DOM probe / JS hooks a moment to report before snapshotting detected streams
-            delay(900L)
             val result = onResolveCaptured(
                 currentPageUrl,
                 pageTitle,
@@ -377,15 +406,6 @@ fun BrowserScreen(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                capturedStreams.take(6).forEach { cs ->
-                    Text(
-                        text = "${cs.kind.name}: ${cs.url.takeLast(80)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
                 if (isResolvingSheet) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(

@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Message
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -19,19 +22,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Headless background WebView network + JS sniffer (port of Snagly Chrome extension's
- * webRequest + MAIN-world fetch/XHR hook + pageProbe).
- * Captures dynamic HLS (.m3u8), DASH (.mpd), and MP4/WebM streams along with exact
- * Referer, Origin, User-Agent, and Cookie headers required by CDNs.
+ * webRequest + MAIN-world fetch/XHR/video hooks + pageProbe + VAST/ad network blocker).
+ * Captures dynamic HLS, DASH, MP4/WebM, extensionless CDN endpoints, and nested embed iframes
+ * along with exact Referer, Origin, User-Agent, and Cookie headers required by CDNs.
  */
 object BackgroundWebSniffer {
 
-    val DEFAULT_USER_AGENT =
+    const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     data class SniffedStream(
@@ -43,17 +48,20 @@ object BackgroundWebSniffer {
         val origin: String? = null,
         val userAgent: String? = null,
         val cookies: String? = null,
-        val fromPlayer: Boolean = false
+        val fromPlayer: Boolean = false,
+        val isMainPlayer: Boolean = false,
+        val isExtensionlessEndpoint: Boolean = false
     )
 
     data class SniffResult(
         val finalPageUrl: String,
         val title: String?,
         val thumbnailUrl: String?,
-        val streams: List<SniffedStream>
+        val streams: List<SniffedStream>,
+        val iframes: List<String> = emptyList()
     )
 
-    private val skipExtRegex = Regex(
+    val skipExtRegex = Regex(
         """\.(?:js|css|png|jpe?g|gif|gifv|webp|apng|avif|svg|ico|woff2?|ttf|eot|ts|m4s|cmfv|cmfa|vtt|srt|ass|ssa|ttml|wasm)(?:[?#]|$)""",
         RegexOption.IGNORE_CASE
     )
@@ -61,42 +69,59 @@ object BackgroundWebSniffer {
         """\.(?:m3u8|mpd|mp4|m4v|webm|mov|mkv)(?:[?#]|$)""",
         RegexOption.IGNORE_CASE
     )
+    private val extensionlessEndpointRegex = Regex(
+        """(?:/hls(?:/|-|_|\?)|chunklist|master(?:\.txt|/|\?)|playlist(?:\.txt|/|\?)|manifest(?:\.txt|/|\?)|/m3u8|/mpd|/edge/|/play/|/stream(?:/|\?)|mime=video|type=hls)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ignoredIframeRegex = Regex(
+        """(recaptcha|hcaptcha|challenges\.cloudflare|turnstile|facebook\.com/plugins|platform\.twitter|disqus\.com|googletagmanager|doubleclick|googlesyndication|about:blank)""",
+        RegexOption.IGNORE_CASE
+    )
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniffPage(
         context: Context,
         pageUrl: String,
-        maxWaitMs: Long = 13_000L,
+        maxWaitMs: Long = 15_000L,
+        referer: String? = null,
         onStage: ((String) -> Unit)? = null
     ): SniffResult = withContext(Dispatchers.Main) {
         val candidates = ConcurrentHashMap<String, SniffedStream>()
+        val discoveredIframes = CopyOnWriteArrayList<String>()
         val titleRef = AtomicReference<String?>(null)
         val thumbRef = AtomicReference<String?>(null)
         val finalUrlRef = AtomicReference(pageUrl)
         val pageFinished = AtomicBoolean(false)
-        val firstMediaAt = AtomicReference(0L)
+        val pageFinishedAt = AtomicReference(0L)
+        val firstMainMediaAt = AtomicReference(0L)
 
         fun recordCandidate(
             rawUrl: String,
             forcedKind: MediaStreamKind? = null,
             hintHeight: Int = 0,
             durationSec: Long = 0L,
-            referer: String? = null,
-            origin: String? = null,
+            refererOverride: String? = null,
+            originOverride: String? = null,
             userAgent: String? = null,
-            fromPlayer: Boolean = false
+            fromPlayer: Boolean = false,
+            isMainPlayer: Boolean = false,
+            isExtensionless: Boolean = false
         ) {
             val clean = rawUrl.trim().replace("&amp;", "&")
             if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return
             if (skipExtRegex.containsMatchIn(clean)) return
-            if (BlockedSites.matchUrl(clean) != null || BlockedSites.isAdOrPreviewUrl(clean) || BlockedSites.isDrmUrl(clean)) return
+            if (BlockedSites.matchUrl(clean) != null ||
+                BlockedSites.isAdNetworkHost(clean) ||
+                BlockedSites.isAdOrPreviewUrl(clean) ||
+                BlockedSites.isDrmUrl(clean)
+            ) return
 
-            val kind = forcedKind ?: classifyUrlKind(clean) ?: return
+            val kind = forcedKind ?: classifyUrlKind(clean) ?: if (isExtensionless) MediaStreamKind.HLS else return
             val cookieStr = runCatching { CookieManager.getInstance().getCookie(clean) }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: runCatching { CookieManager.getInstance().getCookie(finalUrlRef.get()) }.getOrNull()
-            val pageRef = referer?.takeIf { it.isNotBlank() } ?: finalUrlRef.get()
-            val pageOrig = origin?.takeIf { it.isNotBlank() } ?: originOf(pageRef)
+            val pageRef = refererOverride?.takeIf { it.isNotBlank() } ?: finalUrlRef.get()
+            val pageOrig = originOverride?.takeIf { it.isNotBlank() } ?: originOf(pageRef)
             val inferredH = if (hintHeight > 0) hintHeight else Mp4BoxProbe.inferResFromText(clean)
 
             candidates.compute(clean) { _, prev ->
@@ -110,7 +135,9 @@ object BackgroundWebSniffer {
                         origin = pageOrig,
                         userAgent = userAgent ?: DEFAULT_USER_AGENT,
                         cookies = cookieStr,
-                        fromPlayer = fromPlayer
+                        fromPlayer = fromPlayer,
+                        isMainPlayer = isMainPlayer,
+                        isExtensionlessEndpoint = isExtensionless
                     )
                 } else {
                     prev.copy(
@@ -119,11 +146,19 @@ object BackgroundWebSniffer {
                         referer = prev.referer ?: pageRef,
                         origin = prev.origin ?: pageOrig,
                         cookies = prev.cookies ?: cookieStr,
-                        fromPlayer = prev.fromPlayer || fromPlayer
+                        fromPlayer = prev.fromPlayer || fromPlayer,
+                        isMainPlayer = prev.isMainPlayer || isMainPlayer,
+                        isExtensionlessEndpoint = prev.isExtensionlessEndpoint || isExtensionless
                     )
                 }
             }
-            firstMediaAt.compareAndSet(0L, System.currentTimeMillis())
+
+            val looksShortAd = durationSec in 1L..45L && kind == MediaStreamKind.MP4
+            val strongMain = !looksShortAd && !isExtensionless &&
+                (kind == MediaStreamKind.HLS || kind == MediaStreamKind.DASH || durationSec > 45L || isMainPlayer)
+            if (strongMain) {
+                firstMainMediaAt.compareAndSet(0L, System.currentTimeMillis())
+            }
         }
 
         val webView = WebView(context.applicationContext)
@@ -139,8 +174,9 @@ object BackgroundWebSniffer {
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 userAgentString = DEFAULT_USER_AGENT
-                loadsImagesAutomatically = false
-                blockNetworkImage = true
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
+                setSupportMultipleWindows(true)
             }
             webView.layout(0, 0, 1280, 720)
             webView.onResume()
@@ -164,12 +200,16 @@ object BackgroundWebSniffer {
                             val h = obj.optInt("h", 0)
                             val dur = obj.optLong("dur", 0L)
                             val fromPlayer = obj.optBoolean("fromPlayer", false)
+                            val isMain = obj.optBoolean("isMain", false)
+                            val extless = forced == null && classifyUrlKind(u) == null && isPotentialStreamEndpoint(u)
                             recordCandidate(
                                 rawUrl = u,
                                 forcedKind = forced,
                                 hintHeight = h,
                                 durationSec = dur,
-                                fromPlayer = fromPlayer
+                                fromPlayer = fromPlayer,
+                                isMainPlayer = isMain,
+                                isExtensionless = extless
                             )
                         }
                     }
@@ -180,11 +220,50 @@ object BackgroundWebSniffer {
                     if (!title.isNullOrBlank()) titleRef.set(title.trim())
                     if (!thumb.isNullOrBlank() && thumb.startsWith("http", true)) thumbRef.set(thumb.trim())
                 }
+
+                @JavascriptInterface
+                fun onIframes(jsonArrayStr: String) {
+                    runCatching {
+                        val arr = JSONArray(jsonArrayStr)
+                        for (i in 0 until arr.length()) {
+                            val raw = arr.optString(i).trim()
+                            if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) continue
+                            if (ignoredIframeRegex.containsMatchIn(raw)) continue
+                            if (BlockedSites.isAdNetworkHost(raw) || BlockedSites.isAdOrPreviewUrl(raw) ||
+                                BlockedSites.matchUrl(raw) != null
+                            ) continue
+                            if (!discoveredIframes.contains(raw) && raw != finalUrlRef.get()) {
+                                discoveredIframes.add(raw)
+                            }
+                        }
+                    }
+                }
             }
 
             webView.addJavascriptInterface(bridge, "SnaglyAndroid")
-            webView.webChromeClient = WebChromeClient()
+            webView.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean = false
+            }
             webView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val target = request?.url?.toString().orEmpty()
+                    if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
+                        return true
+                    }
+                    if (BlockedSites.matchUrl(target) != null ||
+                        BlockedSites.isAdNetworkHost(target) ||
+                        BlockedSites.isAdOrPreviewUrl(target)
+                    ) {
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (!url.isNullOrBlank()) finalUrlRef.set(url)
                     view?.evaluateJavascript(INJECT_HOOK_JS, null)
@@ -193,8 +272,10 @@ object BackgroundWebSniffer {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (!url.isNullOrBlank()) finalUrlRef.set(url)
                     pageFinished.set(true)
+                    pageFinishedAt.compareAndSet(0L, System.currentTimeMillis())
                     view?.evaluateJavascript(INJECT_HOOK_JS, null)
                     view?.evaluateJavascript(PROBE_DOM_JS, null)
+                    view?.let { dispatchCenterTap(it) }
                 }
 
                 override fun shouldInterceptRequest(
@@ -205,23 +286,35 @@ object BackgroundWebSniffer {
                     val url = req.url?.toString().orEmpty()
                     if (url.isBlank()) return null
 
-                    if (BlockedSites.matchUrl(url) != null) {
+                    // Block known VAST/ad trackers & pre-roll hosts at the network layer
+                    if (BlockedSites.isAdNetworkHost(url) || BlockedSites.isAdOrPreviewUrl(url)) {
+                        return emptyBlockedResponse()
+                    }
+                    if (BlockedSites.matchUrl(url) != null || BlockedSites.isDrmUrl(url)) {
                         return null
                     }
 
-                    if (!skipExtRegex.containsMatchIn(url) && !BlockedSites.isAdOrPreviewUrl(url)) {
-                        val kind = classifyRequest(url, req.requestHeaders)
-                        if (kind != null) {
+                    if (!skipExtRegex.containsMatchIn(url)) {
+                        val accept = req.requestHeaders["Accept"]?.lowercase().orEmpty()
+                        val directKind = classifyUrlKind(url) ?: when {
+                            accept.contains("mpegurl") -> MediaStreamKind.HLS
+                            accept.contains("dash+xml") -> MediaStreamKind.DASH
+                            else -> null
+                        }
+                        val isExtless = directKind == null && isPotentialStreamEndpoint(url)
+                        if (directKind != null || isExtless) {
                             val ref = req.requestHeaders["Referer"] ?: req.requestHeaders["referer"]
                             val orig = req.requestHeaders["Origin"] ?: req.requestHeaders["origin"]
                             val ua = req.requestHeaders["User-Agent"] ?: req.requestHeaders["user-agent"]
                             recordCandidate(
                                 rawUrl = url,
-                                forcedKind = kind,
-                                referer = ref,
-                                origin = orig,
+                                forcedKind = directKind,
+                                refererOverride = ref,
+                                originOverride = orig,
                                 userAgent = ua,
-                                fromPlayer = true
+                                fromPlayer = true,
+                                isMainPlayer = directKind == MediaStreamKind.HLS || directKind == MediaStreamKind.DASH,
+                                isExtensionless = isExtless
                             )
                         }
                     }
@@ -230,10 +323,17 @@ object BackgroundWebSniffer {
             }
 
             onStage?.invoke("Scanning webpage in background...")
-            webView.loadUrl(pageUrl)
+            val extraHeaders = referer?.takeIf { it.startsWith("http", true) }
+                ?.let { mapOf("Referer" to it) }
+            if (extraHeaders != null) {
+                webView.loadUrl(pageUrl, extraHeaders)
+            } else {
+                webView.loadUrl(pageUrl)
+            }
 
             val startedAt = System.currentTimeMillis()
             var ticks = 0
+            var secondTapDone = false
             while (System.currentTimeMillis() - startedAt < maxWaitMs) {
                 delay(400L)
                 ticks++
@@ -242,14 +342,29 @@ object BackgroundWebSniffer {
                     webView.evaluateJavascript(PROBE_DOM_JS, null)
                 }
 
-                val firstHit = firstMediaAt.get()
-                val hasStrongStream = candidates.values.any {
-                    it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH || it.fromPlayer
+                val now = System.currentTimeMillis()
+                val mainHit = firstMainMediaAt.get()
+
+                if (!secondTapDone && mainHit == 0L && now - startedAt >= 3_200L) {
+                    secondTapDone = true
+                    dispatchCenterTap(webView)
+                    webView.evaluateJavascript(PROBE_DOM_JS, null)
                 }
-                if (firstHit > 0L && hasStrongStream && System.currentTimeMillis() - firstHit >= 2_200L) {
+
+                // Exit early ONLY once a confirmed main (non-short-ad) stream has settled
+                if (mainHit > 0L && now - mainHit >= 2_400L) {
                     break
                 }
-                if (pageFinished.get() && firstHit > 0L && System.currentTimeMillis() - firstHit >= 1_800L) {
+
+                // If wrapper page finished loading, only yielded embed iframes and no direct streams,
+                // exit promptly (~3.8s post-load) so VideoExtractor can sniff the iframe directly.
+                val finishedTime = pageFinishedAt.get()
+                if (finishedTime > 0L &&
+                    mainHit == 0L &&
+                    candidates.isEmpty() &&
+                    discoveredIframes.isNotEmpty() &&
+                    now - finishedTime >= 3_800L
+                ) {
                     break
                 }
             }
@@ -258,11 +373,20 @@ object BackgroundWebSniffer {
             webView.evaluateJavascript(PROBE_DOM_JS, null)
             delay(250L)
 
+            val rankedIframes = discoveredIframes.distinct().sortedByDescending { u ->
+                val lower = u.lowercase()
+                var score = 0
+                if (Regex("""(embed|player|stream|watch|video|/e/|/v/|play\.|vid)""").containsMatchIn(lower)) score += 10
+                if (BlockedSites.rootHost(Uri.parse(u).host) != BlockedSites.rootHost(Uri.parse(pageUrl).host)) score += 3
+                score
+            }
+
             SniffResult(
                 finalPageUrl = finalUrlRef.get(),
                 title = titleRef.get(),
                 thumbnailUrl = thumbRef.get(),
-                streams = candidates.values.toList()
+                streams = candidates.values.toList(),
+                iframes = rankedIframes
             )
         } finally {
             runCatching {
@@ -274,28 +398,41 @@ object BackgroundWebSniffer {
         }
     }
 
-    /**
-     * Classifies a network request as media. Besides the file extension it also looks at the Accept
-     * header and the initial "Range: bytes=0-" request every <video>/<audio> element sends, so
-     * streams served from extension-less URLs (e.g. /stream/123, /videoplayback?...) are caught too.
-     * Real content-type verification happens later in VideoExtractor.
-     */
-    fun classifyRequest(url: String, headers: Map<String, String>?): MediaStreamKind? {
-        classifyUrlKind(url)?.let { return it }
-        val h = headers.orEmpty()
-        val accept = h.entries.firstOrNull { it.key.equals("Accept", true) }?.value.orEmpty().lowercase()
-        if (accept.contains("mpegurl")) return MediaStreamKind.HLS
-        if (accept.contains("dash+xml")) return MediaStreamKind.DASH
-        if (skipExtRegex.containsMatchIn(url)) return null
+    private fun dispatchCenterTap(webView: WebView) {
+        runCatching {
+            val downTime = SystemClock.uptimeMillis()
+            val x = 640f
+            val y = 360f
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+            val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, x, y, 0)
+            webView.dispatchTouchEvent(down)
+            webView.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    fun emptyBlockedResponse(): WebResourceResponse = WebResourceResponse(
+        "text/plain",
+        "utf-8",
+        200,
+        "Blocked",
+        emptyMap(),
+        ByteArrayInputStream(ByteArray(0))
+    )
+
+    fun isPotentialStreamEndpoint(url: String): Boolean {
+        if (skipExtRegex.containsMatchIn(url)) return false
+        if (BlockedSites.isAdNetworkHost(url) || BlockedSites.isAdOrPreviewUrl(url)) return false
         val lower = url.lowercase()
-        if (lower.contains("mime=video") || lower.contains("/videoplayback") || lower.contains("video%2fmp4")) {
-            return MediaStreamKind.MP4
+        if (classifyUrlKind(url) != null) return true
+        if (extensionlessEndpointRegex.containsMatchIn(lower)) return true
+        if (lower.contains(".txt") &&
+            (lower.contains("master") || lower.contains("playlist") || lower.contains("hls") || lower.contains("stream"))
+        ) {
+            return true
         }
-        val range = h.entries.firstOrNull { it.key.equals("Range", true) }?.value.orEmpty().replace(" ", "").lowercase()
-        if (range.startsWith("bytes=0-") && !accept.contains("image/") && !accept.contains("text/")) {
-            return MediaStreamKind.MP4
-        }
-        return null
+        return false
     }
 
     fun classifyUrlKind(url: String): MediaStreamKind? {
@@ -316,20 +453,24 @@ object BackgroundWebSniffer {
     }.getOrNull()
 
     /**
-     * Port of Snagly extension's MAIN-world fetch + XHR hook + auto-play / ad-skipper.
+     * Port of Snagly extension's MAIN-world fetch + XHR + HTMLMediaElement hooks.
+     * Captures extensionless #EXTM3U / <MPD> manifests, packed player JSON configs, and <video> src changes.
      */
-    val INJECT_HOOK_JS: String = """
+    const val INJECT_HOOK_JS: String = """
         (function() {
           try {
             if (window.__snaglyHooked) return;
             window.__snaglyHooked = true;
             var seen = {};
+            function isAdText(u) {
+              return /(vast|vmap|preroll|midroll|postroll|doubleclick|googlesyndication|adsterra|exoclick|exosrv|magsrv|tsyndicate|realsrv|trafficjunky|trafficfactory|clickadu|juicyads|popads|springserve|fwmrm|freewheel|innovid|aniview|connatix|vidoomy)/i.test(u || '');
+            }
             function report(arr) {
               if (!arr || !arr.length || !window.SnaglyAndroid) return;
               var fresh = [];
               for (var i = 0; i < arr.length; i++) {
                 var item = arr[i];
-                if (!item || !item.url || seen[item.url]) continue;
+                if (!item || !item.url || seen[item.url] || isAdText(item.url)) continue;
                 seen[item.url] = true;
                 fresh.push(item);
               }
@@ -339,21 +480,35 @@ object BackgroundWebSniffer {
             }
             function scanText(txt, reqUrl) {
               if (!txt || typeof txt !== 'string') return;
-              if (/^\s*#EXTM3U/i.test(txt.slice(0, 64)) && /#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE)/i.test(txt.slice(0, 8000))) {
+              var head = txt.slice(0, 128);
+              if (/^\s*#EXTM3U/i.test(head) && /#EXT-X-(?:STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE)/i.test(txt.slice(0, 8000))) {
                 if (reqUrl && /^https?:/i.test(reqUrl)) {
-                  report([{ url: reqUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true }]);
+                  report([{ url: reqUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
+                }
+              } else if (/<MPD\b/i.test(txt.slice(0, 1024)) && /<AdaptationSet\b/i.test(txt.slice(0, 16000))) {
+                if (reqUrl && /^https?:/i.test(reqUrl)) {
+                  report([{ url: reqUrl, kind: 'dash', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
                 }
               }
-              if (txt.length > 600000 || !/\.(?:m3u8|mpd|mp4|webm|m4v|mov)/i.test(txt)) return;
+              if (txt.length > 600000) return;
               var clean = txt.replace(/\\u0026/gi, '&').replace(/\\u002F/gi, '/').replace(/\\x2F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&');
+              if (!/\.(?:m3u8|mpd|mp4|webm|m4v|mov)|(?:hls|master|playlist|streamUrl|hlsUrl)/i.test(clean)) return;
               var re = /(?:https?:)?\/\/[^\s"'<>\\()]+?\.(?:m3u8|mpd|mp4|m4v|webm|mov)(?:\?[^\s"'<>\\()]*)?/gi;
               var m, list = [];
               while ((m = re.exec(clean)) !== null) {
                 var u = m[0].indexOf('//') === 0 ? location.protocol + m[0] : m[0];
-                if (!/(vast|vmap|preroll|midroll|postroll|doubleclick|googlesyndication)/i.test(u)) {
-                  list.push({ url: u, kind: '', h: 0, dur: 0, fromPlayer: true });
+                if (!isAdText(u)) {
+                  list.push({ url: u, kind: '', h: 0, dur: 0, fromPlayer: true, isMain: /\.(?:m3u8|mpd)/i.test(u) });
                 }
                 if (list.length >= 20) break;
+              }
+              var cf = /["']?(?:file|hlsUrl|hls_url|streamUrl|stream_url|videoUrl|video_url|source)["']?\s*[:=]\s*["']((?:https?:|\/\/)[^"'\s<>\\()]{8,400})["']/gi;
+              while ((m = cf.exec(clean)) !== null) {
+                var cu = m[1].indexOf('//') === 0 ? location.protocol + m[1] : m[1];
+                if (!isAdText(cu) && !/\.(js|css|png|jpe?g|webp|svg|vtt|srt|html?)(?:[?#]|$)/i.test(cu)) {
+                  list.push({ url: cu, kind: '', h: 0, dur: 0, fromPlayer: true, isMain: /(m3u8|mpd|hls|master|playlist)/i.test(cu) });
+                }
+                if (list.length >= 25) break;
               }
               report(list);
             }
@@ -365,13 +520,15 @@ object BackgroundWebSniffer {
                 try {
                   p.then(function(res) {
                     if (!res || !res.ok || typeof res.clone !== 'function') return;
+                    var finalUrl = res.url || reqUrl;
+                    if (isAdText(finalUrl)) return;
                     var ct = ((res.headers && res.headers.get('content-type')) || '').toLowerCase();
                     if (/mpegurl/.test(ct)) {
-                      report([{ url: res.url || reqUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true }]);
+                      report([{ url: finalUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
                     } else if (/dash\+xml/.test(ct)) {
-                      report([{ url: res.url || reqUrl, kind: 'dash', h: 0, dur: 0, fromPlayer: true }]);
+                      report([{ url: finalUrl, kind: 'dash', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
                     } else if (/(json|xml|text|javascript|octet-stream|binary)/.test(ct)) {
-                      res.clone().text().then(function(t) { scanText(t, res.url || reqUrl); }).catch(function(){});
+                      res.clone().text().then(function(t) { scanText(t, finalUrl); }).catch(function(){});
                     }
                   }).catch(function(){});
                 } catch(e) {}
@@ -392,10 +549,11 @@ object BackgroundWebSniffer {
                     if (xhr.status < 200 || xhr.status >= 300) return;
                     var ct = (xhr.getResponseHeader && (xhr.getResponseHeader('content-type') || '')).toLowerCase();
                     var finalUrl = xhr.responseURL || xhr.__snUrl || '';
+                    if (isAdText(finalUrl)) return;
                     if (/mpegurl/.test(ct)) {
-                      report([{ url: finalUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true }]);
+                      report([{ url: finalUrl, kind: 'hls', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
                     } else if (/dash\+xml/.test(ct)) {
-                      report([{ url: finalUrl, kind: 'dash', h: 0, dur: 0, fromPlayer: true }]);
+                      report([{ url: finalUrl, kind: 'dash', h: 0, dur: 0, fromPlayer: true, isMain: true }]);
                     } else if (!xhr.responseType || xhr.responseType === 'text') {
                       scanText(xhr.responseText || '', finalUrl);
                     }
@@ -404,14 +562,29 @@ object BackgroundWebSniffer {
                 return oSend.apply(this, arguments);
               };
             }
+            if (window.HTMLMediaElement && window.HTMLMediaElement.prototype) {
+              var oPlay = window.HTMLMediaElement.prototype.play;
+              window.HTMLMediaElement.prototype.play = function() {
+                try {
+                  var v = this;
+                  var isAdBox = v.closest && v.closest('[class*="ad-playing"],[class*="ad-showing"],[class*="is-ad"],[class*="vjs-ad"],[class*="jw-flag-ads"],[data-ad-playing="true"],[class*="ima-"],[class*="vast"]');
+                  var dur = isFinite(v.duration) ? Math.round(v.duration) : 0;
+                  var src = v.currentSrc || v.src || '';
+                  if (src && /^https?:/i.test(src) && !isAdBox) {
+                    report([{ url: src, kind: '', h: v.videoHeight || 0, dur: dur, fromPlayer: true, isMain: dur === 0 || dur > 45 }]);
+                  }
+                } catch(e) {}
+                return oPlay.apply(this, arguments);
+              };
+            }
           } catch(e) {}
         })();
     """.trimIndent()
 
     /**
-     * Port of Snagly extension's pageProbe + auto-play / playerConfig / resource entries extractor.
+     * Port of Snagly extension's pageProbe + ad/pre-roll skipper + jwplayer/videojs + iframe harvester.
      */
-    val PROBE_DOM_JS: String = """
+    const val PROBE_DOM_JS: String = """
         (function() {
           try {
             var ogTitle = '';
@@ -426,35 +599,80 @@ object BackgroundWebSniffer {
             }
 
             var out = [], seen = {};
-            function add(u, h, dur, fp) {
+            function add(u, h, dur, fp, isMain) {
               if (!u || typeof u !== 'string' || /^(data|blob|javascript):/i.test(u)) return;
               try { u = new URL(u, location.href).href; } catch(e) { return; }
               if (!/^https?:/i.test(u) || seen[u]) return;
               seen[u] = true;
-              out.push({ url: u, kind: '', h: h || 0, dur: Math.round(dur || 0), fromPlayer: !!fp });
+              out.push({ url: u, kind: '', h: h || 0, dur: Math.round(dur || 0), fromPlayer: !!fp, isMain: !!isMain });
             }
 
-            // Trigger muted playback & big play buttons on hidden WebView
+            // Collect all embed iframes (including lazy data-* src)
+            var iframeOut = [], iframeSeen = {};
+            var iframes = document.querySelectorAll('iframe');
+            for (var f = 0; f < iframes.length; f++) {
+              var fr = iframes[f];
+              var candAttrs = [
+                fr.src, fr.getAttribute('src'), fr.getAttribute('data-src'),
+                fr.getAttribute('data-lazy-src'), fr.getAttribute('data-litespeed-src'),
+                fr.getAttribute('data-orig-src'), fr.getAttribute('data-url')
+              ];
+              for (var ca = 0; ca < candAttrs.length; ca++) {
+                var rawF = candAttrs[ca];
+                if (!rawF || /^(about:|javascript:|data:)/i.test(rawF)) continue;
+                try {
+                  var absF = new URL(rawF, location.href).href;
+                  if (/^https?:/i.test(absF) && !iframeSeen[absF]) {
+                    iframeSeen[absF] = true;
+                    iframeOut.push(absF);
+                  }
+                } catch(e) {}
+              }
+            }
+            if (iframeOut.length && window.SnaglyAndroid && window.SnaglyAndroid.onIframes) {
+              window.SnaglyAndroid.onIframes(JSON.stringify(iframeOut));
+            }
+
+            // Click "Skip Ad" buttons if visible to advance pre-roll into main stream
+            var skipSels = ['.vjs-skip-button', '.ytp-ad-skip-button', '.jw-skip', '[class*="skip-ad" i]', '[class*="skipAd" i]', '[class*="skip_ad" i]', '[aria-label*="skip" i]'];
+            for (var sk = 0; sk < skipSels.length; sk++) {
+              try {
+                var sb = document.querySelector(skipSels[sk]);
+                if (sb && !sb.disabled) sb.click();
+              } catch(e) {}
+            }
+
             var vids = document.querySelectorAll('video');
             for (var i = 0; i < vids.length; i++) {
               var v = vids[i];
+              var isAdBox = !!(v.closest && v.closest('[class*="ad-playing"],[class*="ad-showing"],[class*="is-ad"],[class*="vjs-ad"],[class*="jw-flag-ads"],[data-ad-playing="true"],[class*="ima-"],[class*="vast"],[id*="vast"],[id*="preroll"]'));
+              var dur = isFinite(v.duration) ? v.duration : 0;
+              var isMutedLoopPreview = (v.muted && v.loop && dur > 0 && dur <= 35);
+              if (isAdBox || isMutedLoopPreview) {
+                try {
+                  v.muted = true;
+                  if (dur > 1 && dur <= 42) v.currentTime = Math.max(0, dur - 0.15);
+                } catch(e) {}
+                continue;
+              }
               try {
                 v.muted = true;
                 if (v.paused) v.play().catch(function(){});
               } catch(e) {}
-              var dur = isFinite(v.duration) ? v.duration : 0;
-              if (v.currentSrc) add(v.currentSrc, v.videoHeight || 0, dur, true);
-              if (v.src) add(v.src, v.videoHeight || 0, dur, true);
+              var isMain = dur === 0 || dur > 45;
+              if (v.currentSrc) add(v.currentSrc, v.videoHeight || 0, dur, true, isMain);
+              if (v.src) add(v.src, v.videoHeight || 0, dur, true, isMain);
               var srcs = v.querySelectorAll('source');
               for (var j = 0; j < srcs.length; j++) {
                 var s = srcs[j];
                 var lbl = s.getAttribute('label') || s.getAttribute('res') || s.getAttribute('data-res') || s.getAttribute('size') || '';
                 var mh = /(\d{3,4})/.exec(lbl);
-                add(s.src || s.getAttribute('src'), mh ? parseInt(mh[1], 10) : 0, dur, true);
+                add(s.src || s.getAttribute('src'), mh ? parseInt(mh[1], 10) : 0, dur, true, isMain);
               }
             }
 
-            var playSels = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', '[class*="play-btn"]', '[class*="playBtn"]', '[aria-label*="Play" i]'];
+            // Trigger player play overlays
+            var playSels = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', '[class*="play-btn"]', '[class*="playBtn"]', '[class*="play-icon"]', '[aria-label*="Play" i]'];
             for (var k = 0; k < playSels.length; k++) {
               try {
                 var b = document.querySelector(playSels[k]);
@@ -462,23 +680,57 @@ object BackgroundWebSniffer {
               } catch(e) {}
             }
 
+            // Extract from JWPlayer / VideoJS runtime state
+            try {
+              if (typeof window.jwplayer === 'function') {
+                var jp = window.jwplayer();
+                if (jp && typeof jp.getPlaylist === 'function') {
+                  var pl = jp.getPlaylist() || [];
+                  for (var p = 0; p < pl.length; p++) {
+                    var jdur = pl[p].duration || 0;
+                    var jsources = pl[p].sources || (pl[p].allSources) || [];
+                    for (var sIdx = 0; sIdx < jsources.length; sIdx++) {
+                      var srcObj = jsources[sIdx];
+                      if (srcObj && srcObj.file) {
+                        var jh = srcObj.height || (/\d{3,4}/.exec(srcObj.label || '') ? parseInt(/\d{3,4}/.exec(srcObj.label)[0], 10) : 0);
+                        add(srcObj.file, jh, jdur, true, jdur === 0 || jdur > 45);
+                      }
+                    }
+                  }
+                }
+              }
+            } catch(e) {}
+            try {
+              if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+                var vjsPlayers = window.videojs.getAllPlayers() || [];
+                for (var vp = 0; vp < vjsPlayers.length; vp++) {
+                  var vpl = vjsPlayers[vp];
+                  var vdur = (vpl.duration && isFinite(vpl.duration())) ? vpl.duration() : 0;
+                  var cs = vpl.currentSources ? vpl.currentSources() : [];
+                  for (var vs = 0; vs < cs.length; vs++) {
+                    if (cs[vs] && cs[vs].src) add(cs[vs].src, 0, vdur, true, vdur === 0 || vdur > 45);
+                  }
+                }
+              }
+            } catch(e) {}
+
             if (window.performance && performance.getEntriesByType) {
               var res = performance.getEntriesByType('resource') || [];
               for (var r = 0; r < res.length; r++) {
-                if (/\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|#|$)/i.test(res[r].name)) {
-                  add(res[r].name, 0, 0, false);
+                var rn = res[r].name || '';
+                if (/\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|#|$)/i.test(rn) || /\/(?:hls|playlist|master|manifest)\b/i.test(rn)) {
+                  add(rn, 0, 0, false, /\.(m3u8|mpd)/i.test(rn));
                 }
               }
             }
 
-            // Scan inline scripts & data-* attributes
             var dataEls = document.querySelectorAll('[data-src],[data-hls],[data-mp4],[data-video],[data-config],[data-sources],[data-setup]');
             for (var d = 0; d < dataEls.length; d++) {
               var attrs = dataEls[d].attributes || [];
               for (var a = 0; a < attrs.length; a++) {
                 var val = String(attrs[a].value || '').replace(/\\u002F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&');
                 var ms = val.match(/(?:https?:)?\/\/[^\s"'<>\\()]+?\.(?:m3u8|mpd|mp4|m4v|webm|mov)(?:\?[^\s"'<>\\()]*)?/gi);
-                if (ms) for (var z = 0; z < ms.length; z++) add(ms[z], 0, 0, true);
+                if (ms) for (var z = 0; z < ms.length; z++) add(ms[z], 0, 0, true, false);
               }
             }
 
@@ -487,7 +739,7 @@ object BackgroundWebSniffer {
               var txt = (scripts[sc].textContent || '').replace(/\\u0026/gi, '&').replace(/\\u002F/gi, '/').replace(/\\x2F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&');
               if (txt && txt.length < 400000 && /\.(m3u8|mpd|mp4|webm|m4v|mov)/i.test(txt)) {
                 var sm = txt.match(/(?:https?:)?\/\/[^\s"'<>\\()]+?\.(?:m3u8|mpd|mp4|m4v|webm|mov)(?:\?[^\s"'<>\\()]*)?/gi);
-                if (sm) for (var u = 0; u < sm.length && u < 20; u++) add(sm[u], 0, 0, false);
+                if (sm) for (var u = 0; u < sm.length && u < 20; u++) add(sm[u], 0, 0, false, /\.(m3u8|mpd)/i.test(sm[u]));
               }
             }
 

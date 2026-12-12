@@ -350,8 +350,9 @@ object HlsDashParser {
         }
 
         val cleanSegments = if (stripAds && rawSegments.isNotEmpty()) {
-            val filtered = rawSegments.filter { !it.isCueAd }
-            filtered.ifEmpty { rawSegments }
+            val afterCue = rawSegments.filter { !it.isCueAd }
+            val baseList = afterCue.ifEmpty { rawSegments }
+            stripStitchedAdClusters(baseList)
         } else {
             rawSegments
         }
@@ -363,6 +364,62 @@ object HlsDashParser {
             hasAes128 = hasAes128,
             totalDurationSec = totalDur
         )
+    }
+
+    private data class AdCluster(
+        val discontinuity: Int,
+        val rootHost: String,
+        val segments: MutableList<HlsSegmentSpec>,
+        var durationSec: Double
+    )
+
+    private fun stripStitchedAdClusters(segments: List<HlsSegmentSpec>): List<HlsSegmentSpec> {
+        if (segments.size < 4) return segments
+        val totalDur = segments.sumOf { it.durationSec }
+        if (totalDur <= 0.0) return segments
+
+        val clusters = mutableListOf<AdCluster>()
+        for (seg in segments) {
+            val host = runCatching { BlockedSites.rootHost(URI(seg.url).host) }.getOrDefault("")
+            val prev = clusters.lastOrNull()
+            if (prev != null && prev.discontinuity == seg.discontinuity && prev.rootHost == host) {
+                prev.segments.add(seg)
+                prev.durationSec += seg.durationSec
+            } else {
+                clusters.add(
+                    AdCluster(
+                        discontinuity = seg.discontinuity,
+                        rootHost = host,
+                        segments = mutableListOf(seg),
+                        durationSec = seg.durationSec
+                    )
+                )
+            }
+        }
+
+        if (clusters.size < 2) return segments
+        val mainCluster = clusters.maxByOrNull { it.durationSec } ?: return segments
+        if (mainCluster.durationSec < 60.0) return segments
+
+        val kept = mutableListOf<HlsSegmentSpec>()
+        for (cluster in clusters) {
+            val isSamePrimaryCluster = cluster === mainCluster
+            val hasDiscontinuityOrForeignHost =
+                cluster.discontinuity != mainCluster.discontinuity ||
+                    (cluster.rootHost.isNotEmpty() && cluster.rootHost != mainCluster.rootHost)
+
+            val isShortAdBreak = !isSamePrimaryCluster && hasDiscontinuityOrForeignHost && (
+                (cluster.durationSec <= 120.0 && cluster.durationSec < mainCluster.durationSec * 0.45) ||
+                    (cluster.rootHost.isNotEmpty() && cluster.rootHost != mainCluster.rootHost && cluster.durationSec <= 180.0)
+                )
+
+            if (!isShortAdBreak) {
+                kept.addAll(cluster.segments)
+            }
+        }
+
+        val keptDur = kept.sumOf { it.durationSec }
+        return if (kept.isNotEmpty() && keptDur >= totalDur * 0.15) kept else segments
     }
 
     fun parseDashMpd(

@@ -3,8 +3,8 @@ package com.snagly.app.domain
 import android.net.Uri
 
 /**
- * Exact Kotlin port of Snagly extension's BlockedSites domain & DRM safety checker.
- * Strictly blocks YouTube, Netflix, Prime Video, Hotstar, streaming CDNs, and embedded redirect URLs.
+ * Exact Kotlin port of Snagly extension's BlockedSites + Detect.isJunk / PPHLS.isAdUrl / isPreviewUrl.
+ * Strictly blocks YouTube, DRM streaming services, ad networks, VAST/VMAP pre-rolls, and preview clips.
  */
 object BlockedSites {
 
@@ -28,20 +28,35 @@ object BlockedSites {
         Regex("(edef8ba9|9a04f079|drm_license|license\\.wv|clearkey|com\\.widevine\\.alpha|com\\.microsoft\\.playready|com\\.apple\\.fps)", RegexOption.IGNORE_CASE)
 
     private val adHostList = listOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "imasdk.googleapis.com",
-        "2mdn.net", "moatads.com", "adnxs.com", "adsrvr.org", "taboola.com", "outbrain.com",
-        "criteo.com", "pubmatic.com", "rubiconproject.com", "openx.net", "spotxchange.com",
-        "teads.tv", "exoclick.com", "juicyads.com", "trafficjunky.net", "popads.net",
-        "propellerads.com", "scorecardresearch.com", "omtrdc.net"
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com",
+        "googletagmanager.com", "imasdk.googleapis.com", "2mdn.net", "moatads.com", "adnxs.com",
+        "adsrvr.org", "advertising.com", "taboola.com", "outbrain.com", "criteo.com", "criteo.net",
+        "pubmatic.com", "rubiconproject.com", "openx.net", "smartadserver.com", "spotxchange.com",
+        "spotx.tv", "springserve.com", "teads.tv", "tremorhub.com", "adform.net",
+        "amazon-adsystem.com", "serving-sys.com", "innovid.com", "jwpltx.com", "scorecardresearch.com",
+        "imrworldwide.com", "yieldmo.com", "primis.tech", "adcolony.com", "unityads.unity3d.com",
+        "applovin.com", "vungle.com", "inmobi.com", "chartboost.com", "ads.yahoo.com",
+        "ads.twitter.com", "adtech.com", "freewheel.tv", "fwmrm.net", "btrll.com", "bidswitch.net",
+        "lijit.com", "sharethrough.com", "gumgum.com", "vidazoo.com", "adskeeper.com", "mgid.com",
+        "exoclick.com", "exosrv.com", "juicyads.com", "trafficjunky.net", "trafficfactory.biz",
+        "popads.net", "propellerads.com", "adsterra.com", "adxpansion.com", "adnium.com",
+        "aniview.com", "brid.tv", "clickadu.com", "connatix.com", "ero-advertising.com",
+        "flashtalking.com", "lkqd.net", "magsrv.com", "realsrv.com", "tsyndicate.com",
+        "vidoomy.com", "omtrdc.net", "demdex.net"
     )
 
     private val adPathRegex = Regex(
-        "(^|[/_.-])(ads?|adv|advert|advertising|adserver|adserve|adtag|adunit|preroll|midroll|postroll|vast|vmap|sponsor|sponsored|commercial|beacon|telemetry|pixel)([/_.-]|$)",
+        "(^|[/_.-])(ads?|adserver|adserve|adservice|adsystem|advert|adverts|advertising|advertisement|adnxs|adsterra|adxpansion|adnium|aniview|bidswitch|bumper|campaign|clickadu|commercial|connatix|creative|criteo|doubleclick|ero-?advertising|exoclick|exosrv|flashtalking|googlesyndication|googleadservices|imasdk|innovid|juicyads|lkqd|magsrv|mid-?roll|openx|outstream|popads|post-?roll|pre-?roll|pubmatic|realsrv|rubiconproject|skip-?ad|sponsor|sponsored|spotx|springserve|teads|telemetry|beacon|pixel|track(?:er|ing)?|trafficfactory|trafficjunky|tsyndicate|vast|vidoomy|vmap|vpaid|yieldmo|adtag|adunit|ad_?media|ad_?src|ad_?source)([/_.-]|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val adQueryRegex = Regex(
+        "[?&](ad_?(id|unit|type|tag|slot|break|position|format|url|src|media)|adunit|adtag|adsystem|vast|vmap|preroll|midroll|postroll|is_ad|campaign_?id|creative_?id|tracking_?id)=",
         RegexOption.IGNORE_CASE
     )
 
     private val previewPathRegex = Regex(
-        "(^|[/_.-])(previews?|thumbs?|thumbnails?|hover|teaser|trailers?|promo|intro|outro|sample|mediabook|storyboards?|sprites?|mosaic|poster|animated|loop|gifv?|vthumb|flipbook)([/_.-]|$)",
+        "(^|[/_.-])(previews?|thumbs?|thumbnails?|hover|teaser|teasers|trailers?|promo|intro|outro|sample|mediabook|storyboards?|sprites?|mosaic|poster|animated|loop|gifv?|vthumb|flipbook|snippet|p_vid|preview_vid|lowres|160p|180p)([/_.-]|$)",
         RegexOption.IGNORE_CASE
     )
 
@@ -124,6 +139,11 @@ object BlockedSites {
     fun normHost(host: String?): String =
         (host ?: "").trim().lowercase().trimEnd('.')
 
+    fun rootHost(host: String?): String {
+        val parts = normHost(host).removePrefix("www.").split('.').filter { it.isNotEmpty() }
+        return if (parts.size >= 2) parts.takeLast(2).joinToString(".") else parts.firstOrNull().orEmpty()
+    }
+
     private fun hostMatches(host: String, domain: String): Boolean =
         host == domain || host.endsWith(".$domain")
 
@@ -169,16 +189,30 @@ object BlockedSites {
     fun isDrmUrl(rawUrl: String?): Boolean =
         drmUriOrManifestRegex.containsMatchIn(rawUrl.orEmpty())
 
+    fun isAdNetworkHost(rawUrl: String?): Boolean {
+        val uri = parseHttpUri(rawUrl) ?: return false
+        val host = normHost(uri.host)
+        return adHostList.any { hostMatches(host, it) }
+    }
+
     fun isAdOrPreviewUrl(rawUrl: String?): Boolean {
         val uri = parseHttpUri(rawUrl) ?: return false
         val host = normHost(uri.host)
         if (adHostList.any { hostMatches(host, it) }) return true
         val path = uri.encodedPath.orEmpty()
         if (adPathRegex.containsMatchIn(host + path) || previewPathRegex.containsMatchIn(path)) return true
-        val query = uri.encodedQuery.orEmpty()
-        if (Regex("(ad_?(id|unit|type|tag|slot|break)|vast|vmap)=", RegexOption.IGNORE_CASE).containsMatchIn(query)) {
-            return true
-        }
+        if (adQueryRegex.containsMatchIn(rawUrl.orEmpty())) return true
+        return false
+    }
+
+    /**
+     * Checks if a resolved stream is likely a 5-45s pre-roll/bumper ad or preview loop.
+     */
+    fun isLikelyShortAdOrPreview(url: String?, durationSec: Long, sizeBytes: Long, hasLongAlternative: Boolean): Boolean {
+        if (isAdOrPreviewUrl(url)) return true
+        if (durationSec in 1L..45L && hasLongAlternative) return true
+        if (durationSec in 1L..35L && sizeBytes in 1L..8_000_000L) return true
+        if (sizeBytes in 1L..1_500_000L && hasLongAlternative) return true
         return false
     }
 
