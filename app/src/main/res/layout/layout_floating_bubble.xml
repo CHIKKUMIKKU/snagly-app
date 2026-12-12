@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/bubbleRoot"
+    android:layout_width="60dp"
+    android:layout_height="60dp"
+    android:padding="4dp">
+
+    <FrameLayout
+        android:id="@+id/bubbleCircle"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:background="@drawable/bg_bubble_circle"
+        android:elevation="8dp">
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_gravity="center"
+            android:contentDescription="@string/app_name"
+            android:src="@drawable/ic_snagly_mark" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/tvBubbleBadge"
+        android:layout_width="18dp"
+        android:layout_height="18dp"
+        android:layout_gravity="top|end"
+        android:background="@drawable/bg_bubble_circle"
+        android:gravity="center"
+        android:text="0"
+        android:textColor="@android:color/white"
+        android:textSize="10sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+</FrameLayout>

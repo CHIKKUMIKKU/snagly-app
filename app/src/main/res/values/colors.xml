@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="snagly_accent">#2563EB</color>
+    <color name="snagly_accent_soft">#EFF6FF</color>
+    <color name="snagly_bg">#0F172A</color>
+    <color name="snagly_surface">#111827</color>
+    <color name="snagly_surface_elevated">#1E293B</color>
+    <color name="snagly_border">#334155</color>
+    <color name="snagly_ink">#F8FAFC</color>
+    <color name="snagly_muted">#94A3B8</color>
+    <color name="snagly_ok">#22C55E</color>
+    <color name="snagly_bad">#EF4444</color>
+    <color name="snagly_bad_soft">#450A0A</color>
+    <color name="snagly_warn">#F59E0B</color>
+</resources>
