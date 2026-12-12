@@ -299,7 +299,7 @@ object BackgroundWebSniffer {
     /**
      * Port of Snagly extension's MAIN-world fetch + XHR hook + auto-play / ad-skipper.
      */
-    const val INJECT_HOOK_JS: String = """
+    val INJECT_HOOK_JS: String = """
         (function() {
           try {
             if (window.__snaglyHooked) return;
