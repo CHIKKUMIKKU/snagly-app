@@ -26,7 +26,7 @@ class SnaglyApplication : Application() {
         MobileAds.initialize(this) {}
 
         database = SnaglyDatabase.getInstance(this)
-        extractor = VideoExtractor()
+        extractor = VideoExtractor(this)
         repository = DownloadRepository(this, database.downloadDao())
     }
 

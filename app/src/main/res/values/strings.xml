@@ -4,5 +4,5 @@
     <string name="overlay_channel_name">Snagly Floating Bubble</string>
     <string name="download_channel_name">Snagly Active Downloads</string>
     <string name="overlay_notif_title">Snagly Bubble Active</string>
-    <string name="overlay_notif_text">Tap the floating bubble anywhere to paste a video link</string>
+    <string name="overlay_notif_text">Tap the floating bubble anywhere to detect and download video links</string>
 </resources>

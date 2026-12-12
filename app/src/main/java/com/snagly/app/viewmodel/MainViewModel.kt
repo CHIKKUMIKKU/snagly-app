@@ -14,6 +14,7 @@ import com.snagly.app.domain.VideoQualityOption
 import com.snagly.app.service.FloatingOverlayService
 import com.snagly.app.util.PermissionStatus
 import com.snagly.app.util.PermissionsHelper
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,9 +23,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class QuickFetchUiState(
+    val urlInput: String = "",
     val isLoading: Boolean = false,
+    val stageText: String = "",
     val videoInfo: FetchedVideoInfo? = null,
-    val error: String? = null
+    val error: String? = null,
+    val queuedMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -46,14 +50,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val completedDownloads: StateFlow<List<DownloadEntity>> = app.repository.completedDownloads
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private var fetchJob: Job? = null
+
     fun refreshPermissions() {
         _permissionStatus.value = PermissionsHelper.checkStatus(app)
         _overlayRunning.value = FloatingOverlayService.isServiceRunning
     }
 
-    fun startFloatingBubble() {
+    fun startFloatingBubble(initialUrl: String? = null) {
+        val cleanUrl = PermissionsHelper.extractFirstHttpUrl(initialUrl)
         val intent = Intent(app, FloatingOverlayService::class.java).apply {
-            action = FloatingOverlayService.ACTION_START
+            if (!cleanUrl.isNullOrBlank()) {
+                action = FloatingOverlayService.ACTION_FETCH_URL
+                putExtra(FloatingOverlayService.EXTRA_URL, cleanUrl)
+            } else {
+                action = FloatingOverlayService.ACTION_START
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             app.startForegroundService(intent)
@@ -71,18 +83,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _overlayRunning.value = false
     }
 
+    fun updateUrlInput(url: String) {
+        _quickFetch.value = _quickFetch.value.copy(urlInput = url, error = null, queuedMessage = null)
+    }
+
+    fun handleIncomingSharedUrl(rawText: String?) {
+        val extracted = PermissionsHelper.extractFirstHttpUrl(rawText) ?: return
+        _quickFetch.value = _quickFetch.value.copy(urlInput = extracted, error = null, queuedMessage = null)
+        fetchUrl(extracted)
+        if (_overlayRunning.value && _permissionStatus.value.overlayGranted) {
+            startFloatingBubble(extracted)
+        }
+    }
+
     fun fetchUrl(rawUrl: String) {
-        val safety = BlockedSites.evaluate(rawUrl)
+        val cleanUrl = PermissionsHelper.extractFirstHttpUrl(rawUrl) ?: rawUrl.trim()
+        val safety = BlockedSites.evaluate(cleanUrl)
         if (safety.blocked) {
-            _quickFetch.value = QuickFetchUiState(error = safety.reason)
+            _quickFetch.value = _quickFetch.value.copy(
+                urlInput = cleanUrl,
+                isLoading = false,
+                stageText = "",
+                videoInfo = null,
+                error = safety.reason,
+                queuedMessage = null
+            )
             return
         }
-        _quickFetch.value = QuickFetchUiState(isLoading = true)
-        viewModelScope.launch {
-            runCatching { app.extractor.fetchMetadata(rawUrl) }
-                .onSuccess { info -> _quickFetch.value = QuickFetchUiState(videoInfo = info) }
-                .onFailure { err -> _quickFetch.value = QuickFetchUiState(error = err.message) }
+
+        fetchJob?.cancel()
+        _quickFetch.value = _quickFetch.value.copy(
+            urlInput = cleanUrl,
+            isLoading = true,
+            stageText = "Detecting streams & resolutions in background...",
+            error = null,
+            queuedMessage = null
+        )
+
+        fetchJob = viewModelScope.launch {
+            runCatching {
+                app.extractor.fetchMetadata(cleanUrl) { stage ->
+                    _quickFetch.value = _quickFetch.value.copy(stageText = stage)
+                }
+            }.onSuccess { info ->
+                _quickFetch.value = QuickFetchUiState(
+                    urlInput = info.pageUrl,
+                    isLoading = false,
+                    videoInfo = info
+                )
+            }.onFailure { err ->
+                _quickFetch.value = QuickFetchUiState(
+                    urlInput = cleanUrl,
+                    isLoading = false,
+                    error = err.message ?: "No downloadable video stream detected."
+                )
+            }
         }
+    }
+
+    suspend fun resolveBrowserStreams(
+        pageUrl: String,
+        titleHint: String?,
+        thumbHint: String?,
+        captured: List<com.snagly.app.data.BackgroundWebSniffer.SniffedStream>,
+        onStage: ((String) -> Unit)? = null
+    ): Result<FetchedVideoInfo> = runCatching {
+        app.extractor.resolveCapturedStreams(
+            pageUrl = pageUrl,
+            titleHint = titleHint,
+            thumbHint = thumbHint,
+            captured = captured,
+            onStage = onStage
+        )
     }
 
     fun enqueueQuality(
@@ -97,7 +169,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 thumbnailUrl = info.thumbnailUrl,
                 quality = option,
                 trimRange = trimRange
-            )
+            ).onSuccess {
+                _quickFetch.value = _quickFetch.value.copy(
+                    queuedMessage = "Started ${option.label} download in background"
+                )
+            }.onFailure { err ->
+                _quickFetch.value = _quickFetch.value.copy(
+                    error = err.message ?: "Could not start download"
+                )
+            }
         }
     }
 

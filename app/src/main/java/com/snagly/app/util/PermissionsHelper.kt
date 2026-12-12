@@ -32,16 +32,18 @@ object PermissionsHelper {
             true
         }
 
-        val media = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
+        // Android 10+ (API 29+) writes to Movies/Snagly via MediaStore without requiring broad storage permissions,
+        // and Trimmer picks local videos through the system GetContent picker.
+        val media = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> true
+            else -> ContextCompat.checkSelfPermission(
                 context,
-                Manifest.permission.READ_MEDIA_VIDEO
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
         }
 
         return PermissionStatus(
@@ -56,13 +58,42 @@ object PermissionsHelper {
         Uri.parse("package:${context.packageName}")
     )
 
-    fun requiredRuntimePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        arrayOf(
+    /**
+     * Standard Android runtime popup permissions (no Settings screen required).
+     */
+    fun requiredRuntimePermissions(): Array<String> = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }.toTypedArray()
+
+    /**
+     * Optional media library read permission when user wants in-app access to device library.
+     */
+    fun optionalMediaPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
             Manifest.permission.POST_NOTIFICATIONS,
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_AUDIO
         )
-    } else {
-        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        )
+        else -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        )
+    }
+
+    /**
+     * Extracts the first valid http(s) URL from shared text (e.g. browser Share Sheet payload).
+     */
+    fun extractFirstHttpUrl(rawText: String?): String? {
+        if (rawText.isNullOrBlank()) return null
+        val match = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE).find(rawText.trim())
+        return match?.value?.trimEnd('.', ',', ';', ')', ']')
     }
 }

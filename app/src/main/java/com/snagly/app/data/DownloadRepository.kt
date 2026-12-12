@@ -28,8 +28,8 @@ class DownloadRepository(
     val completedDownloads: Flow<List<DownloadEntity>> = dao.observeCompleted()
 
     /**
-     * Immediately enqueues a concurrent WorkManager download job for the tapped resolution chip.
-     * Supports multiple/bulk downloads running simultaneously.
+     * Immediately enqueues a concurrent WorkManager download job for the tapped resolution chip,
+     * preserving exact Referer, Origin, User-Agent, Cookie, and paired Audio track URLs.
      */
     suspend fun enqueueDownload(
         title: String,
@@ -56,7 +56,12 @@ class DownloadRepository(
             progress = 0,
             totalBytes = quality.estimatedBytes,
             trimStartSec = trimRange?.startSec,
-            trimEndSec = trimRange?.endSec
+            trimEndSec = trimRange?.endSec,
+            referer = quality.referer ?: sourceUrl,
+            origin = quality.origin,
+            userAgent = quality.userAgent,
+            cookies = quality.cookies,
+            audioUrl = quality.audioUrl
         )
         dao.upsert(entity)
         enqueueWorker(id)
@@ -96,7 +101,6 @@ class DownloadRepository(
             .addTag("snagly_bulk_download")
             .build()
 
-        // Unique per downloadId so multiple downloads run concurrently without cancelling each other
         workManager.enqueueUniqueWork(
             workName(downloadId),
             ExistingWorkPolicy.REPLACE,

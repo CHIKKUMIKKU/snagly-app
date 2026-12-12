@@ -23,5 +23,10 @@ data class DownloadEntity(
     val trimEndSec: Long? = null,
     val outputUri: String? = null,
     val errorMessage: String? = null,
+    val referer: String? = null,
+    val origin: String? = null,
+    val userAgent: String? = null,
+    val cookies: String? = null,
+    val audioUrl: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 )

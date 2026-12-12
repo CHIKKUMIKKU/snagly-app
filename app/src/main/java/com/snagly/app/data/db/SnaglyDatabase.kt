@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [DownloadEntity::class], version = 1, exportSchema = false)
+@Database(entities = [DownloadEntity::class], version = 2, exportSchema = false)
 abstract class SnaglyDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
 
@@ -19,7 +19,10 @@ abstract class SnaglyDatabase : RoomDatabase() {
                     context.applicationContext,
                     SnaglyDatabase::class.java,
                     "snagly_downloads.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }

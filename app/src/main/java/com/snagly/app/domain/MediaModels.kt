@@ -15,7 +15,13 @@ data class VideoQualityOption(
     val kind: MediaStreamKind,
     val estimatedBytes: Long = 0L,
     val bitrateBps: Long = 0L,
-    val isAudioOnly: Boolean = false
+    val isAudioOnly: Boolean = false,
+    val referer: String? = null,
+    val origin: String? = null,
+    val userAgent: String? = null,
+    val cookies: String? = null,
+    val audioUrl: String? = null,
+    val codecLabel: String? = null
 )
 
 data class TrimRange(

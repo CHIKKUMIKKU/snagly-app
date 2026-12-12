@@ -18,7 +18,7 @@ import com.google.android.gms.ads.AdView
 
 /**
  * Google AdMob Adaptive Banner Ad using official Test Unit ID.
- * Placed strictly inside MainActivity's main app screens (Home, Downloads, Trimmer).
+ * Placed strictly inside MainActivity's main app screens (Home, Browser, Downloads, Trimmer).
  * Never placed inside WindowManager overlays to remain compliant with AdMob policy.
  */
 @Composable

@@ -19,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -40,18 +41,21 @@ import com.snagly.app.domain.FetchedVideoInfo
 import com.snagly.app.domain.TrimRange
 import com.snagly.app.domain.VideoQualityOption
 import com.snagly.app.ui.MainActivity
+import com.snagly.app.util.PermissionsHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
  * ForegroundService rendering a draggable floating circle bubble on top of other apps.
- * Tapping expands the compact Floating Tab card right on screen (URL paste/fetch, BlockedSites check,
- * clickable resolution chips, quick trim toggle, and live WorkManager download queue).
+ * Tapping expands the Floating Tab and automatically checks the clipboard (or shared intent URL)
+ * to pre-fill and run background HLS/DASH/MP4 stream & resolution detection.
  *
  * AdMob Policy Note: Zero AdMob views are placed inside this WindowManager overlay.
  */
@@ -67,8 +71,25 @@ class FloatingOverlayService : Service() {
     private lateinit var queueAdapter: OverlayQueueAdapter
     private lateinit var imageLoader: ImageLoader
 
+    private lateinit var etUrl: EditText
+    private lateinit var btnFetch: Button
+    private lateinit var tvError: TextView
+    private lateinit var pbFetching: ProgressBar
+    private lateinit var tvFetchingStatus: TextView
+    private lateinit var layoutFetched: LinearLayout
+    private lateinit var ivThumb: ImageView
+    private lateinit var tvTitle: TextView
+    private lateinit var tvMeta: TextView
+    private lateinit var switchTrim: SwitchCompat
+    private lateinit var layoutTrimInputs: LinearLayout
+    private lateinit var etTrimStart: EditText
+    private lateinit var etTrimEnd: EditText
+    private lateinit var layoutChips: LinearLayout
+
     private var isExpanded = false
     private var currentVideo: FetchedVideoInfo? = null
+    private var detectJob: Job? = null
+    private var lastAutoDetectedUrl: String? = null
 
     private val app get() = application as SnaglyApplication
 
@@ -89,8 +110,18 @@ class FloatingOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopSelf()
-            ACTION_EXPAND -> if (!isExpanded) expandToFloatingTab()
+            ACTION_EXPAND -> if (!isExpanded) expandToFloatingTab(autoDetectClipboard = true)
             ACTION_COLLAPSE -> if (isExpanded) collapseToBubble()
+            ACTION_FETCH_URL -> {
+                val url = PermissionsHelper.extractFirstHttpUrl(intent.getStringExtra(EXTRA_URL))
+                if (!isExpanded) expandToFloatingTab(autoDetectClipboard = false)
+                if (!url.isNullOrBlank()) {
+                    etUrl.setText(url)
+                    etUrl.setSelection(url.length)
+                    lastAutoDetectedUrl = url
+                    triggerBackgroundDetect(url)
+                }
+            }
         }
         return START_STICKY
     }
@@ -99,6 +130,7 @@ class FloatingOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        detectJob?.cancel()
         serviceScope.cancel()
         runCatching { if (::bubbleView.isInitialized && bubbleView.isAttachedToWindow) windowManager.removeView(bubbleView) }
         runCatching { if (::floatingTabView.isInitialized && floatingTabView.isAttachedToWindow) windowManager.removeView(floatingTabView) }
@@ -175,7 +207,7 @@ class FloatingOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 140
+            y = 120
         }
 
         attachBubbleDragListener()
@@ -218,7 +250,7 @@ class FloatingOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        expandToFloatingTab()
+                        expandToFloatingTab(autoDetectClipboard = true)
                     } else {
                         snapBubbleToEdge()
                     }
@@ -242,29 +274,68 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun bindFloatingTabUi() {
+        val headerHandle = floatingTabView.findViewById<LinearLayout>(R.id.headerDragHandle)
         val btnMinimize = floatingTabView.findViewById<TextView>(R.id.btnMinimizeBubble)
         val btnStop = floatingTabView.findViewById<TextView>(R.id.btnStopService)
-        val etUrl = floatingTabView.findViewById<EditText>(R.id.etVideoUrl)
+        etUrl = floatingTabView.findViewById(R.id.etVideoUrl)
         val btnPaste = floatingTabView.findViewById<Button>(R.id.btnPasteUrl)
-        val btnFetch = floatingTabView.findViewById<Button>(R.id.btnFetchVideo)
-        val tvError = floatingTabView.findViewById<TextView>(R.id.tvOverlayError)
-        val pbFetching = floatingTabView.findViewById<ProgressBar>(R.id.pbFetching)
-        val layoutFetched = floatingTabView.findViewById<LinearLayout>(R.id.layoutFetchedSection)
-        val ivThumb = floatingTabView.findViewById<ImageView>(R.id.ivVideoThumb)
-        val tvTitle = floatingTabView.findViewById<TextView>(R.id.tvVideoTitle)
-        val tvMeta = floatingTabView.findViewById<TextView>(R.id.tvVideoMeta)
-        val switchTrim = floatingTabView.findViewById<SwitchCompat>(R.id.switchQuickTrim)
-        val layoutTrimInputs = floatingTabView.findViewById<LinearLayout>(R.id.layoutTrimInputs)
-        val etTrimStart = floatingTabView.findViewById<EditText>(R.id.etTrimStart)
-        val etTrimEnd = floatingTabView.findViewById<EditText>(R.id.etTrimEnd)
-        val layoutChips = floatingTabView.findViewById<LinearLayout>(R.id.layoutResolutionChips)
+        btnFetch = floatingTabView.findViewById(R.id.btnFetchVideo)
+        tvError = floatingTabView.findViewById(R.id.tvOverlayError)
+        pbFetching = floatingTabView.findViewById(R.id.pbFetching)
+        tvFetchingStatus = floatingTabView.findViewById(R.id.tvFetchingStatus)
+        layoutFetched = floatingTabView.findViewById(R.id.layoutFetchedSection)
+        ivThumb = floatingTabView.findViewById(R.id.ivVideoThumb)
+        tvTitle = floatingTabView.findViewById(R.id.tvVideoTitle)
+        tvMeta = floatingTabView.findViewById(R.id.tvVideoMeta)
+        switchTrim = floatingTabView.findViewById(R.id.switchQuickTrim)
+        layoutTrimInputs = floatingTabView.findViewById(R.id.layoutTrimInputs)
+        etTrimStart = floatingTabView.findViewById(R.id.etTrimStart)
+        etTrimEnd = floatingTabView.findViewById(R.id.etTrimEnd)
+        layoutChips = floatingTabView.findViewById(R.id.layoutResolutionChips)
         val rvQueue = floatingTabView.findViewById<RecyclerView>(R.id.rvOverlayQueue)
 
         btnMinimize.setOnClickListener { collapseToBubble() }
         btnStop.setOnClickListener { stopSelf() }
 
-        // Ensure soft keyboard works cleanly inside WindowManager floating card
+        // Allow dragging the expanded Floating Tab by its header bar
+        var tabStartX = 0
+        var tabStartY = 0
+        var touchStartX = 0f
+        var touchStartY = 0f
+        headerHandle.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    tabStartX = tabParams.x
+                    tabStartY = tabParams.y
+                    touchStartX = event.rawX
+                    touchStartY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tabParams.x = tabStartX + (event.rawX - touchStartX).toInt()
+                    tabParams.y = (tabStartY + (event.rawY - touchStartY).toInt()).coerceAtLeast(24)
+                    if (floatingTabView.isAttachedToWindow) {
+                        windowManager.updateViewLayout(floatingTabView, tabParams)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Dismiss soft keyboard cleanly when user taps outside the Floating Tab
+        floatingTabView.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_OUTSIDE) {
+                hideSoftKeyboard()
+                etUrl.clearFocus()
+                etTrimStart.clearFocus()
+                etTrimEnd.clearFocus()
+            }
+            false
+        }
+
         val focusEnabler = View.OnFocusChangeListener { v, hasFocus ->
             if (hasFocus && isExpanded) {
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -275,20 +346,27 @@ class FloatingOverlayService : Service() {
         etTrimStart.onFocusChangeListener = focusEnabler
         etTrimEnd.onFocusChangeListener = focusEnabler
 
+        etUrl.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                hideSoftKeyboard()
+                triggerBackgroundDetect(etUrl.text.toString().trim())
+                true
+            } else {
+                false
+            }
+        }
+
         switchTrim.setOnCheckedChangeListener { _, checked ->
             layoutTrimInputs.visibility = if (checked) View.VISIBLE else View.GONE
         }
 
-        // One-tap Paste from Android ClipboardManager
         btnPaste.setOnClickListener {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clipText = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-
-            if (clipText.isNotEmpty()) {
-                etUrl.setText(clipText)
-                etUrl.setSelection(clipText.length)
+            val clipUrl = readClipboardUrl(rawFallback = true)
+            if (!clipUrl.isNullOrBlank()) {
+                etUrl.setText(clipUrl)
+                etUrl.setSelection(clipUrl.length)
                 tvError.visibility = View.GONE
+                triggerBackgroundDetect(clipUrl)
             } else {
                 tvError.text = "Clipboard is empty."
                 tvError.visibility = View.VISIBLE
@@ -296,71 +374,8 @@ class FloatingOverlayService : Service() {
         }
 
         btnFetch.setOnClickListener {
-            val url = etUrl.text.toString().trim()
-            val safety = BlockedSites.evaluate(url)
-            if (safety.blocked) {
-                layoutFetched.visibility = View.GONE
-                tvError.text = safety.reason
-                tvError.visibility = View.VISIBLE
-                return@setOnClickListener
-            }
-
-            tvError.visibility = View.GONE
-            pbFetching.visibility = View.VISIBLE
-            btnFetch.isEnabled = false
-
-            serviceScope.launch {
-                val result = runCatching { app.extractor.fetchMetadata(url) }
-                pbFetching.visibility = View.GONE
-                btnFetch.isEnabled = true
-
-                result.onSuccess { info ->
-                    currentVideo = info
-                    layoutFetched.visibility = View.VISIBLE
-                    tvTitle.text = info.title
-                    tvMeta.text = buildString {
-                        append(if (info.durationSec > 0) formatDuration(info.durationSec) else "Stream ready")
-                        if (info.isLive) append(" · LIVE")
-                    }
-                    if (info.durationSec > 0 && etTrimEnd.text.isNullOrBlank()) {
-                        etTrimEnd.setText(formatDuration(info.durationSec))
-                    }
-                    if (!info.thumbnailUrl.isNullOrBlank()) {
-                        val req = ImageRequest.Builder(this@FloatingOverlayService)
-                            .data(info.thumbnailUrl)
-                            .target(ivThumb)
-                            .build()
-                        imageLoader.enqueue(req)
-                    } else {
-                        ivThumb.setImageResource(R.drawable.ic_snagly_mark)
-                    }
-
-                    renderResolutionChips(layoutChips, info.qualities) { chosen ->
-                        val trimRange = if (switchTrim.isChecked) {
-                            val s = parseTimestamp(etTrimStart.text.toString()) ?: 0L
-                            val e = parseTimestamp(etTrimEnd.text.toString()) ?: (s + 30L)
-                            if (e > s) TrimRange(s, e) else null
-                        } else null
-
-                        serviceScope.launch {
-                            app.repository.enqueueDownload(
-                                title = info.title,
-                                sourceUrl = info.pageUrl,
-                                thumbnailUrl = info.thumbnailUrl,
-                                quality = chosen,
-                                trimRange = trimRange
-                            ).onFailure { err ->
-                                tvError.text = err.message ?: "Unable to queue download."
-                                tvError.visibility = View.VISIBLE
-                            }
-                        }
-                    }
-                }.onFailure { err ->
-                    layoutFetched.visibility = View.GONE
-                    tvError.text = err.message ?: "Could not fetch video details."
-                    tvError.visibility = View.VISIBLE
-                }
-            }
+            hideSoftKeyboard()
+            triggerBackgroundDetect(etUrl.text.toString().trim())
         }
 
         queueAdapter = OverlayQueueAdapter(
@@ -379,6 +394,113 @@ class FloatingOverlayService : Service() {
         )
         rvQueue.layoutManager = LinearLayoutManager(this)
         rvQueue.adapter = queueAdapter
+    }
+
+    private fun readClipboardUrl(rawFallback: Boolean = false): String? {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val clipText = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+        if (clipText.isEmpty()) return null
+        return PermissionsHelper.extractFirstHttpUrl(clipText) ?: if (rawFallback) clipText else null
+    }
+
+    private fun tryAutoFillFromClipboard() {
+        serviceScope.launch {
+            // Brief yield so WindowManager window receives foreground focus for Android 10+ clipboard access
+            delay(140L)
+            if (!isExpanded) return@launch
+            val clipUrl = readClipboardUrl(rawFallback = false) ?: return@launch
+            val existing = etUrl.text.toString().trim()
+            if (clipUrl != existing && (existing.isEmpty() || clipUrl != lastAutoDetectedUrl)) {
+                val safety = BlockedSites.evaluate(clipUrl)
+                if (!safety.blocked) {
+                    etUrl.setText(clipUrl)
+                    etUrl.setSelection(clipUrl.length)
+                    lastAutoDetectedUrl = clipUrl
+                    triggerBackgroundDetect(clipUrl)
+                }
+            }
+        }
+    }
+
+    private fun triggerBackgroundDetect(rawUrl: String) {
+        val url = PermissionsHelper.extractFirstHttpUrl(rawUrl) ?: rawUrl.trim()
+        val safety = BlockedSites.evaluate(url)
+        if (safety.blocked) {
+            layoutFetched.visibility = View.GONE
+            tvError.text = safety.reason
+            tvError.visibility = View.VISIBLE
+            return
+        }
+
+        detectJob?.cancel()
+        tvError.visibility = View.GONE
+        pbFetching.visibility = View.VISIBLE
+        tvFetchingStatus.visibility = View.VISIBLE
+        tvFetchingStatus.text = "Detecting streams & resolutions in background..."
+        btnFetch.isEnabled = false
+
+        detectJob = serviceScope.launch {
+            val result = runCatching {
+                app.extractor.fetchMetadata(url) { stage ->
+                    serviceScope.launch {
+                        tvFetchingStatus.text = stage
+                    }
+                }
+            }
+
+            pbFetching.visibility = View.GONE
+            tvFetchingStatus.visibility = View.GONE
+            btnFetch.isEnabled = true
+
+            result.onSuccess { info ->
+                currentVideo = info
+                layoutFetched.visibility = View.VISIBLE
+                tvTitle.text = info.title
+                tvMeta.text = buildString {
+                    append(if (info.durationSec > 0) formatDuration(info.durationSec) else "Stream ready")
+                    append(" · ${info.qualities.size} options")
+                    if (info.isLive) append(" · LIVE")
+                }
+                if (info.durationSec > 0 && etTrimEnd.text.isNullOrBlank()) {
+                    etTrimEnd.setText(formatDuration(info.durationSec))
+                }
+                if (!info.thumbnailUrl.isNullOrBlank()) {
+                    val req = ImageRequest.Builder(this@FloatingOverlayService)
+                        .data(info.thumbnailUrl)
+                        .target(ivThumb)
+                        .build()
+                    imageLoader.enqueue(req)
+                } else {
+                    ivThumb.setImageResource(R.drawable.ic_snagly_mark)
+                }
+
+                renderResolutionChips(layoutChips, info.qualities) { chosen ->
+                    val trimRange = if (switchTrim.isChecked) {
+                        val s = parseTimestamp(etTrimStart.text.toString()) ?: 0L
+                        val e = parseTimestamp(etTrimEnd.text.toString()) ?: (s + 30L)
+                        if (e > s) TrimRange(s, e) else null
+                    } else null
+
+                    serviceScope.launch {
+                        app.repository.enqueueDownload(
+                            title = info.title,
+                            sourceUrl = info.pageUrl,
+                            thumbnailUrl = info.thumbnailUrl,
+                            quality = chosen,
+                            trimRange = trimRange
+                        ).onFailure { err ->
+                            tvError.text = err.message ?: "Unable to queue download."
+                            tvError.visibility = View.VISIBLE
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                layoutFetched.visibility = View.GONE
+                tvError.text = err.message ?: "Could not detect playable streams on this page."
+                tvError.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun renderResolutionChips(
@@ -431,20 +553,28 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun expandToFloatingTab() {
-        if (isExpanded) return
-        isExpanded = true
-        if (bubbleView.isAttachedToWindow) windowManager.removeView(bubbleView)
-        if (!floatingTabView.isAttachedToWindow) windowManager.addView(floatingTabView, tabParams)
+    private fun expandToFloatingTab(autoDetectClipboard: Boolean) {
+        if (!isExpanded) {
+            isExpanded = true
+            if (bubbleView.isAttachedToWindow) windowManager.removeView(bubbleView)
+            if (!floatingTabView.isAttachedToWindow) windowManager.addView(floatingTabView, tabParams)
+        }
+        if (autoDetectClipboard) {
+            tryAutoFillFromClipboard()
+        }
     }
 
     private fun collapseToBubble() {
         if (!isExpanded) return
         isExpanded = false
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(floatingTabView.windowToken, 0)
+        hideSoftKeyboard()
         if (floatingTabView.isAttachedToWindow) windowManager.removeView(floatingTabView)
         if (!bubbleView.isAttachedToWindow) windowManager.addView(bubbleView, bubbleParams)
+    }
+
+    private fun hideSoftKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(floatingTabView.windowToken, 0)
     }
 
     private fun formatDuration(sec: Long): String {
@@ -469,6 +599,8 @@ class FloatingOverlayService : Service() {
         const val ACTION_STOP = "com.snagly.app.action.STOP_OVERLAY"
         const val ACTION_EXPAND = "com.snagly.app.action.EXPAND_OVERLAY"
         const val ACTION_COLLAPSE = "com.snagly.app.action.COLLAPSE_OVERLAY"
+        const val ACTION_FETCH_URL = "com.snagly.app.action.FETCH_URL_OVERLAY"
+        const val EXTRA_URL = "extra_url"
         private const val NOTIFICATION_ID = 1001
 
         @Volatile

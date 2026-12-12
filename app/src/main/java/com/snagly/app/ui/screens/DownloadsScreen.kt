@@ -54,7 +54,7 @@ fun DownloadsScreen(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Open the Snagly floating bubble, paste a video link, and tap any resolution chip to start.",
+                    text = "Use the Browser tab, share a link from Chrome, or tap the floating bubble to detect and download videos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -138,24 +138,29 @@ private fun DownloadRowCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val statusLabel = when (item.status) {
-                    DownloadStatus.DOWNLOADING.name -> "${item.progress}% · ${formatSpeed(item.speedBps)}"
+                    DownloadStatus.DOWNLOADING.name -> if (item.speedBps > 0) "${item.progress}% · ${formatSpeed(item.speedBps)}" else "Downloading ${item.progress}%..."
                     DownloadStatus.COMPLETED.name -> "Saved (${formatSize(item.totalBytes)})"
                     DownloadStatus.PAUSED.name -> "Paused at ${item.progress}%"
                     DownloadStatus.FAILED.name -> item.errorMessage ?: "Failed"
-                    DownloadStatus.TRIMMING.name -> "Trimming with Media3..."
+                    DownloadStatus.TRIMMING.name -> "Remuxing / Saving..."
                     else -> item.status
                 }
                 Text(
                     text = statusLabel,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (item.status == DownloadStatus.FAILED.name) Color(0xFFEF4444)
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (isCompleted && item.outputUri != null) {
-                        OutlinedButton(onClick = onTrim) {
-                            Text("Trim")
+                        if (item.streamKind != "AUDIO") {
+                            OutlinedButton(onClick = onTrim) {
+                                Text("Trim")
+                            }
                         }
                         TextButton(onClick = onDelete) {
                             Text("Remove")
@@ -181,7 +186,7 @@ private fun formatSpeed(bps: Long): String {
 }
 
 private fun formatSize(bytes: Long): String {
-    if (bytes <= 0L) return "Unknown"
+    if (bytes <= 0L) return "Saved"
     val mb = bytes / (1024.0 * 1024.0)
     return String.format(Locale.US, "%.1f MB", mb)
 }

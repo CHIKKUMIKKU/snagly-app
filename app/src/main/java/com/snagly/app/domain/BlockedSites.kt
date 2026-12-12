@@ -25,7 +25,25 @@ object BlockedSites {
         Regex("(^|/)((gp/video|prime-video|primevideo))(/|$)", RegexOption.IGNORE_CASE)
 
     private val drmUriOrManifestRegex =
-        Regex("(widevine|playready|fairplay|edef8ba9|9a04f079|drm_license|license\\.wv|clearkey)", RegexOption.IGNORE_CASE)
+        Regex("(edef8ba9|9a04f079|drm_license|license\\.wv|clearkey|com\\.widevine\\.alpha|com\\.microsoft\\.playready|com\\.apple\\.fps)", RegexOption.IGNORE_CASE)
+
+    private val adHostList = listOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "imasdk.googleapis.com",
+        "2mdn.net", "moatads.com", "adnxs.com", "adsrvr.org", "taboola.com", "outbrain.com",
+        "criteo.com", "pubmatic.com", "rubiconproject.com", "openx.net", "spotxchange.com",
+        "teads.tv", "exoclick.com", "juicyads.com", "trafficjunky.net", "popads.net",
+        "propellerads.com", "scorecardresearch.com", "omtrdc.net"
+    )
+
+    private val adPathRegex = Regex(
+        "(^|[/_.-])(ads?|adv|advert|advertising|adserver|adserve|adtag|adunit|preroll|midroll|postroll|vast|vmap|sponsor|sponsored|commercial|beacon|telemetry|pixel)([/_.-]|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val previewPathRegex = Regex(
+        "(^|[/_.-])(previews?|thumbs?|thumbnails?|hover|teaser|trailers?|promo|intro|outro|sample|mediabook|storyboards?|sprites?|mosaic|poster|animated|loop|gifv?|vthumb|flipbook)([/_.-]|$)",
+        RegexOption.IGNORE_CASE
+    )
 
     private val rules: List<Rule> = buildList {
         fun addGroup(group: String, domains: List<String>, pathRegex: Regex? = null) {
@@ -150,6 +168,19 @@ object BlockedSites {
 
     fun isDrmUrl(rawUrl: String?): Boolean =
         drmUriOrManifestRegex.containsMatchIn(rawUrl.orEmpty())
+
+    fun isAdOrPreviewUrl(rawUrl: String?): Boolean {
+        val uri = parseHttpUri(rawUrl) ?: return false
+        val host = normHost(uri.host)
+        if (adHostList.any { hostMatches(host, it) }) return true
+        val path = uri.encodedPath.orEmpty()
+        if (adPathRegex.containsMatchIn(host + path) || previewPathRegex.containsMatchIn(path)) return true
+        val query = uri.encodedQuery.orEmpty()
+        if (Regex("(ad_?(id|unit|type|tag|slot|break)|vast|vmap)=", RegexOption.IGNORE_CASE).containsMatchIn(query)) {
+            return true
+        }
+        return false
+    }
 
     fun evaluate(vararg urls: String?): SafetyResult {
         val primary = parseHttpUri(urls.firstOrNull())

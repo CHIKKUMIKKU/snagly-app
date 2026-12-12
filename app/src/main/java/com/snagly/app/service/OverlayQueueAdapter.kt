@@ -51,9 +51,9 @@ class OverlayQueueAdapter(
             val speedText = formatSpeed(item.speedBps)
             val statusLine = when (item.status) {
                 DownloadStatus.QUEUED.name -> "Queued..."
-                DownloadStatus.DOWNLOADING.name -> "${item.progress}% · $speedText"
+                DownloadStatus.DOWNLOADING.name -> if (item.speedBps > 0) "${item.progress}% · $speedText" else "Downloading ${item.progress}%..."
                 DownloadStatus.PAUSED.name -> "Paused (${item.progress}%)"
-                DownloadStatus.TRIMMING.name -> "Trimming clip..."
+                DownloadStatus.TRIMMING.name -> "Muxing / Saving clip..."
                 DownloadStatus.COMPLETED.name -> "Saved to Movies/Snagly"
                 DownloadStatus.FAILED.name -> item.errorMessage ?: "Failed"
                 else -> "Cancelled"
