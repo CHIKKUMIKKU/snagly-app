@@ -72,6 +72,7 @@ import com.snagly.app.domain.FetchedVideoInfo
 import com.snagly.app.domain.MediaStreamKind
 import com.snagly.app.domain.Mp4BoxProbe
 import com.snagly.app.domain.VideoQualityOption
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 
@@ -249,6 +250,25 @@ fun BrowserScreen(
                     view?.evaluateJavascript(BackgroundWebSniffer.PROBE_DOM_JS, null)
                 }
 
+                override fun onLoadResource(view: WebView?, url: String?) {
+                    val u = url.orEmpty()
+                    if (!u.startsWith("http", true)) return
+                    val kind = BackgroundWebSniffer.classifyUrlKind(u) ?: return
+                    val ref = currentPageUrl
+                    recordStream(
+                        BackgroundWebSniffer.SniffedStream(
+                            url = u,
+                            kind = kind,
+                            hintHeight = Mp4BoxProbe.inferResFromText(u),
+                            referer = ref,
+                            origin = originOf(ref),
+                            userAgent = BackgroundWebSniffer.DEFAULT_USER_AGENT,
+                            cookies = runCatching { CookieManager.getInstance().getCookie(u) }.getOrNull(),
+                            fromPlayer = true
+                        )
+                    )
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -258,12 +278,7 @@ fun BrowserScreen(
                     if (url.isBlank() || BlockedSites.matchUrl(url) != null || BlockedSites.isAdOrPreviewUrl(url)) {
                         return null
                     }
-                    val accept = req.requestHeaders["Accept"]?.lowercase().orEmpty()
-                    val kind = BackgroundWebSniffer.classifyUrlKind(url) ?: when {
-                        accept.contains("mpegurl") -> MediaStreamKind.HLS
-                        accept.contains("dash+xml") -> MediaStreamKind.DASH
-                        else -> null
-                    }
+                    val kind = BackgroundWebSniffer.classifyRequest(url, req.requestHeaders)
                     if (kind != null) {
                         val ref = req.requestHeaders["Referer"] ?: req.requestHeaders["referer"] ?: currentPageUrl
                         val orig = req.requestHeaders["Origin"] ?: req.requestHeaders["origin"] ?: originOf(ref)
@@ -330,6 +345,8 @@ fun BrowserScreen(
         queuedNotice = null
         sheetStage = "Checking ${capturedStreams.size} detected stream(s)..."
         scope.launch {
+            // Give the DOM probe / JS hooks a moment to report before snapshotting detected streams
+            delay(900L)
             val result = onResolveCaptured(
                 currentPageUrl,
                 pageTitle,
@@ -360,6 +377,15 @@ fun BrowserScreen(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
+                capturedStreams.take(6).forEach { cs ->
+                    Text(
+                        text = "${cs.kind.name}: ${cs.url.takeLast(80)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (isResolvingSheet) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(
