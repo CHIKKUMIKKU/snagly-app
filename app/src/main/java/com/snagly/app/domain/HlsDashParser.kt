@@ -99,7 +99,8 @@ object HlsDashParser {
         referer: String? = null,
         origin: String? = null,
         userAgent: String? = null,
-        cookies: String? = null
+        cookies: String? = null,
+        hintHeight: Int = 0
     ): FetchedVideoInfo {
         assertNoDrmInHls(body)
 
@@ -137,13 +138,14 @@ object HlsDashParser {
                         val variantUrl = resolveRelative(manifestUrl, lines[nextIdx])
                         val res = attrs["RESOLUTION"].orEmpty()
                         val dims = res.lowercase().split('x').mapNotNull { it.toIntOrNull() }
+                        val bw = (attrs["AVERAGE-BANDWIDTH"] ?: attrs["BANDWIDTH"])?.toLongOrNull() ?: 0L
                         val rawHeight = when {
                             dims.size == 2 -> max(min(dims[0], dims[1]), (max(dims[0], dims[1]) * 9f / 16f).roundToInt())
                             dims.size == 1 -> dims[0]
-                            else -> Mp4BoxProbe.inferResFromText(variantUrl)
+                            else -> Mp4BoxProbe.inferResFromText(variantUrl).takeIf { it > 0 }
+                                ?: Mp4BoxProbe.tierFromBandwidth(bw)
                         }
                         val height = Mp4BoxProbe.snapTier(if (rawHeight > 0) rawHeight else 720)
-                        val bw = (attrs["AVERAGE-BANDWIDTH"] ?: attrs["BANDWIDTH"])?.toLongOrNull() ?: 0L
                         val codecs = formatCodec(attrs["CODECS"])
                         val audioGroupId = attrs["AUDIO"]
                         val matchedAudioUrl = audioGroupId?.let { grp ->
@@ -182,7 +184,11 @@ object HlsDashParser {
             .sortedWith(compareByDescending<VideoQualityOption> { it.height }.thenByDescending { it.bitrateBps })
             .distinctBy { it.height }
             .ifEmpty {
-                val inferred = Mp4BoxProbe.snapTier(Mp4BoxProbe.inferResFromText(manifestUrl)).let { if (it > 0) it else 720 }
+                val inferred = if (hintHeight > 0) {
+                    Mp4BoxProbe.snapTier(hintHeight)
+                } else {
+                    Mp4BoxProbe.snapTier(Mp4BoxProbe.inferResFromText(manifestUrl)).let { if (it > 0) it else 720 }
+                }
                 listOf(
                     VideoQualityOption(
                         id = "hls_auto",

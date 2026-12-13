@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -72,9 +73,10 @@ import com.snagly.app.domain.BlockedSites
 import com.snagly.app.domain.FetchedVideoInfo
 import com.snagly.app.domain.MediaStreamKind
 import com.snagly.app.domain.Mp4BoxProbe
+import com.snagly.app.domain.PlayerState
 import com.snagly.app.domain.VideoQualityOption
 import kotlinx.coroutines.launch
-import org.json.JSONArray
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Play-Store-compliant In-App Browser with automatic background video & resolution detection.
@@ -91,6 +93,7 @@ fun BrowserScreen(
         titleHint: String?,
         thumbHint: String?,
         captured: List<BackgroundWebSniffer.SniffedStream>,
+        players: List<PlayerState>,
         onStage: (String) -> Unit
     ) -> Result<FetchedVideoInfo>,
     onEnqueueQuality: (FetchedVideoInfo, VideoQualityOption) -> Unit,
@@ -111,6 +114,8 @@ fun BrowserScreen(
     var isLoadingPage by remember { mutableStateOf(false) }
 
     val capturedStreams = remember { mutableStateListOf<BackgroundWebSniffer.SniffedStream>() }
+    val playerStates = remember { ConcurrentHashMap<String, PlayerState>() }
+    var selectedVideoIdx by remember { mutableIntStateOf(0) }
 
     var showSheet by remember { mutableStateOf(false) }
     var isResolvingSheet by remember { mutableStateOf(false) }
@@ -119,15 +124,13 @@ fun BrowserScreen(
     var sheetError by remember { mutableStateOf<String?>(null) }
     var queuedNotice by remember { mutableStateOf<String?>(null) }
 
-    fun recordStream(stream: BackgroundWebSniffer.SniffedStream) {
+    fun recordStream(stream: BackgroundWebSniffer.SniffedStream, telemetry: Boolean = false) {
         if (BlockedSites.matchUrl(stream.url) != null ||
             BlockedSites.isAdNetworkHost(stream.url) ||
             BlockedSites.isAdOrPreviewUrl(stream.url) ||
             BlockedSites.isDrmUrl(stream.url)
         ) return
-        if (stream.durationSec in 1L..45L && stream.kind == MediaStreamKind.MP4 && !stream.isMainPlayer) {
-            return
-        }
+        // NOTE: video length is never used to drop a stream (a 1s or 10s main video is still a video).
         scope.launch {
             val idx = capturedStreams.indexOfFirst { it.url == stream.url }
             if (idx == -1) {
@@ -137,7 +140,11 @@ fun BrowserScreen(
                 capturedStreams[idx] = prev.copy(
                     hintHeight = maxOf(prev.hintHeight, stream.hintHeight),
                     durationSec = maxOf(prev.durationSec, stream.durationSec),
-                    isMainPlayer = prev.isMainPlayer || stream.isMainPlayer
+                    isMainPlayer = if (telemetry) stream.isMainPlayer else (prev.isMainPlayer || stream.isMainPlayer),
+                    inAdContext = if (telemetry) stream.inAdContext else prev.inAdContext,
+                    isPlaying = if (telemetry) stream.isPlaying else prev.isPlaying,
+                    areaPct = maxOf(prev.areaPct, stream.areaPct),
+                    isPreviewLike = if (telemetry) stream.isPreviewLike else prev.isPreviewLike
                 )
             }
         }
@@ -169,42 +176,46 @@ fun BrowserScreen(
                 object {
                     @JavascriptInterface
                     fun onMedia(jsonArrayStr: String) {
-                        runCatching {
-                            val arr = JSONArray(jsonArrayStr)
-                            val ref = currentPageUrl
-                            val cookies = runCatching { CookieManager.getInstance().getCookie(ref) }.getOrNull()
-                            for (i in 0 until arr.length()) {
-                                val obj = arr.optJSONObject(i) ?: continue
-                                val u = obj.optString("url")
-                                if (!u.startsWith("http", true)) continue
-                                val forced = when (obj.optString("kind").lowercase()) {
-                                    "hls" -> MediaStreamKind.HLS
-                                    "dash" -> MediaStreamKind.DASH
-                                    "mp4" -> MediaStreamKind.MP4
-                                    else -> null
-                                }
-                                val directKind = forced ?: BackgroundWebSniffer.classifyUrlKind(u)
-                                val isExtless = directKind == null && BackgroundWebSniffer.isPotentialStreamEndpoint(u)
-                                if (directKind == null && !isExtless) continue
+                        val ref = currentPageUrl
+                        val cookies = runCatching { CookieManager.getInstance().getCookie(ref) }.getOrNull()
+                        for (r in BackgroundWebSniffer.parseMediaReports(jsonArrayStr)) {
+                            if (!r.url.startsWith("http", true)) continue
+                            val directKind = r.forcedKind ?: BackgroundWebSniffer.classifyUrlKind(r.url)
+                            // <video>.currentSrc is media even when the URL has no extension (token / stream endpoints)
+                            val isExtless = directKind == null &&
+                                (r.telemetry || BackgroundWebSniffer.isPotentialStreamEndpoint(r.url))
+                            if (directKind == null && !isExtless) continue
 
-                                recordStream(
-                                    BackgroundWebSniffer.SniffedStream(
-                                        url = u,
-                                        kind = directKind ?: MediaStreamKind.HLS,
-                                        hintHeight = obj.optInt("h", 0).takeIf { it > 0 }
-                                            ?: Mp4BoxProbe.inferResFromText(u),
-                                        durationSec = obj.optLong("dur", 0L),
-                                        referer = ref,
-                                        origin = originOf(ref),
-                                        userAgent = BackgroundWebSniffer.DEFAULT_USER_AGENT,
-                                        cookies = cookies,
-                                        fromPlayer = obj.optBoolean("fromPlayer", false),
-                                        isMainPlayer = obj.optBoolean("isMain", false),
-                                        isExtensionlessEndpoint = isExtless
-                                    )
-                                )
-                            }
+                            recordStream(
+                                BackgroundWebSniffer.SniffedStream(
+                                    url = r.url,
+                                    kind = directKind ?: MediaStreamKind.HLS,
+                                    hintHeight = r.hintHeight.takeIf { it > 0 }
+                                        ?: Mp4BoxProbe.inferResFromText(r.url),
+                                    durationSec = r.durationSec,
+                                    referer = ref,
+                                    origin = originOf(ref),
+                                    userAgent = BackgroundWebSniffer.DEFAULT_USER_AGENT,
+                                    cookies = cookies,
+                                    fromPlayer = r.fromPlayer,
+                                    isMainPlayer = r.isMain,
+                                    isExtensionlessEndpoint = isExtless,
+                                    inAdContext = r.inAd,
+                                    isPlaying = r.playing,
+                                    areaPct = r.areaPct,
+                                    isPreviewLike = r.preview
+                                ),
+                                telemetry = r.telemetry
+                            )
                         }
+                    }
+
+                    @JavascriptInterface
+                    fun onPlayers(jsonArrayStr: String) {
+                        BackgroundWebSniffer.mergePlayerStates(
+                            playerStates,
+                            BackgroundWebSniffer.parsePlayerStates(jsonArrayStr)
+                        )
                     }
 
                     @JavascriptInterface
@@ -222,6 +233,7 @@ fun BrowserScreen(
                 },
                 "SnaglyAndroid"
             )
+            BackgroundWebSniffer.installDocumentStartHooks(this)
 
             webChromeClient = object : WebChromeClient() {
                 override fun onCreateWindow(
@@ -264,6 +276,8 @@ fun BrowserScreen(
                     if (!url.isNullOrBlank()) {
                         if (url != currentPageUrl) {
                             capturedStreams.clear()
+                            playerStates.clear()
+                            selectedVideoIdx = 0
                             resolvedInfo = null
                             queuedNotice = null
                             pageThumb = null
@@ -362,6 +376,8 @@ fun BrowserScreen(
         }
         blockedReason = null
         capturedStreams.clear()
+        playerStates.clear()
+        selectedVideoIdx = 0
         resolvedInfo = null
         queuedNotice = null
         addressInput = target
@@ -374,13 +390,15 @@ fun BrowserScreen(
         isResolvingSheet = true
         sheetError = null
         queuedNotice = null
+        selectedVideoIdx = 0
         sheetStage = "Checking ${capturedStreams.size} detected stream(s)..."
         scope.launch {
             val result = onResolveCaptured(
                 currentPageUrl,
                 pageTitle,
                 pageThumb,
-                capturedStreams.toList()
+                capturedStreams.toList(),
+                playerStates.values.toList()
             ) { stage ->
                 sheetStage = stage
             }
@@ -441,6 +459,8 @@ fun BrowserScreen(
                     }
                 }
                 resolvedInfo?.let { info ->
+                    val allVideos = listOf(info.copy(alternatives = emptyList())) + info.alternatives
+                    val activeInfo = allVideos[selectedVideoIdx.coerceIn(0, allVideos.lastIndex)]
                     Text(
                         text = info.title,
                         style = MaterialTheme.typography.bodyMedium,
@@ -448,6 +468,33 @@ fun BrowserScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (allVideos.size > 1) {
+                        Text(
+                            text = "${allVideos.size} videos found on this page - pick the one you want:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            allVideos.forEachIndexed { i, v ->
+                                FilterChip(
+                                    selected = i == selectedVideoIdx,
+                                    onClick = { selectedVideoIdx = i },
+                                    label = { Text(describeVideo(i, v)) }
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = describeVideo(0, activeInfo),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = "Tap any resolution chip to start background download:",
                         style = MaterialTheme.typography.bodySmall,
@@ -459,10 +506,10 @@ fun BrowserScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        info.qualities.forEach { option ->
+                        activeInfo.qualities.forEach { option ->
                             AssistChip(
                                 onClick = {
-                                    onEnqueueQuality(info, option)
+                                    onEnqueueQuality(activeInfo, option)
                                     queuedNotice = "Started ${option.label} download!"
                                 },
                                 label = { Text(option.label) }
@@ -580,3 +627,26 @@ private fun originOf(url: String?): String? = runCatching {
     val port = if (u.port != -1 && u.port != 80 && u.port != 443) ":${u.port}" else ""
     "${u.scheme}://${u.host}$port"
 }.getOrNull()
+
+/** Short human description of one detected video: "Best match | 0:10 | 1080p | HLS". */
+internal fun describeVideo(index: Int, v: FetchedVideoInfo): String {
+    val top = v.qualities.filter { !it.isAudioOnly }.maxByOrNull { it.height }
+    val parts = ArrayList<String>()
+    parts.add(if (index == 0) "Best match" else "Video ${index + 1}")
+    if (v.durationSec > 0L) {
+        val h = v.durationSec / 3600
+        val m = (v.durationSec % 3600) / 60
+        val sec = v.durationSec % 60
+        parts.add(if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec))
+    }
+    top?.let {
+        if (it.height > 0) parts.add("${it.height}p")
+        parts.add(when (it.kind) {
+            MediaStreamKind.HLS -> "HLS"
+            MediaStreamKind.DASH -> "DASH"
+            else -> "MP4"
+        })
+    }
+    v.tag?.let { parts.add(it) }
+    return parts.joinToString(" | ")
+}

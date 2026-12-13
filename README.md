@@ -1,4 +1,4 @@
-# Snagly Android (v2.6.3)
+# Snagly Android (v2.7.0)
 
 Native Android port of **Snagly** built with Kotlin, Jetpack Compose, WindowManager Floating Bubble, WorkManager, native `MediaExtractor`/`MediaMuxer` remuxing, and AndroidX Media3 Transformer.
 
@@ -19,6 +19,24 @@ Native Android port of **Snagly** built with Kotlin, Jetpack Compose, WindowMana
    - Added **Share Sheet (`ACTION_SEND`)** receiver so sharing a page from Chrome/browsers auto-fills Snagly and triggers detection.
    - Auto-fills valid clipboard URLs when expanding the floating bubble.
    - Prompts standard OS runtime permission popups automatically on launch (`POST_NOTIFICATIONS` on Android 13+), removes unnecessary Android 10+ storage blockers (`MediaStore`), and shows an explanation dialog before opening Snagly's single overlay toggle (`SYSTEM_ALERT_WINDOW`).
+
+## v2.7.0 - Detection Engine v3 (main video, any length)
+
+**Problem fixed:** the detector decided "ad / trailer" from the video LENGTH (<= 45 s) and from over-broad URL words,
+so short main videos were dropped and pre-rolls / trailers were picked instead.
+
+1. **No length-based rejection anywhere.** A 1 second or 10 second main video is detected exactly like a 1 hour one.
+2. **Player telemetry** (`INJECT_HOOK_JS`): every `<video>` (also inside cross-origin iframes, via
+   `addDocumentStartJavaScript`) reports its real duration, decoded height, size on screen, playing state and whether it
+   sits inside an ad container. The video that is really playing is matched to a stream by URL or by real duration.
+3. **Rank, never delete.** Ads, hover previews and trailers are ranked lower. Everything else found is shown under
+   "N videos found - pick the one you want", so a wrong guess is one tap from fixed.
+4. **Resolution fixes:** HLS master duration is read from a variant playlist, variants without `RESOLUTION` use a bandwidth
+   estimate instead of a silent 720p, single-quality streams take the real decoded height from the player, tiny MP4s
+   (< 200 KB) are no longer rejected, sibling tiers must have a real MP4/WebM header.
+5. The in-app browser no longer mutes, auto-plays, clicks or seeks the video you are watching (those actions now run only in
+   the hidden background sniffer, and it only skips a video when the player itself says an ad is playing).
+6. `<video>.currentSrc` without a file extension (token / `/stream?id=` URLs) is now detected.
 
 ## Building the APK
 

@@ -13,8 +13,8 @@ android {
         applicationId = "com.snagly.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.6.3"
+        versionCode = 3
+        versionName = "2.7.0"
     }
 
     buildTypes {
@@ -69,6 +69,7 @@ dependencies {
     implementation(libs.androidx.recyclerview)
     implementation(libs.androidx.cardview)
     implementation(libs.okhttp)
+    implementation(libs.androidx.webkit)
     implementation(libs.coil.compose)
     implementation(libs.coil.core)
 

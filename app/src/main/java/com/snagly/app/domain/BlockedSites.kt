@@ -4,7 +4,8 @@ import android.net.Uri
 
 /**
  * Exact Kotlin port of Snagly extension's BlockedSites + Detect.isJunk / PPHLS.isAdUrl / isPreviewUrl.
- * Strictly blocks YouTube, DRM streaming services, ad networks, VAST/VMAP pre-rolls, and preview clips.
+ * Blocks YouTube, DRM streaming services, ad networks and VAST/VMAP pre-rolls.
+ * Video LENGTH is never used to decide whether something is an ad (a 1 second main video is still a video).
  */
 object BlockedSites {
 
@@ -45,8 +46,10 @@ object BlockedSites {
         "vidoomy.com", "omtrdc.net", "demdex.net"
     )
 
+    // Only ad-specific tokens. Generic words (campaign, creative, commercial, sponsor, track, pixel, beacon...)
+    // used to be here and silently dropped real videos / HLS segments whose paths happened to contain them.
     private val adPathRegex = Regex(
-        "(^|[/_.-])(ads?|adserver|adserve|adservice|adsystem|advert|adverts|advertising|advertisement|adnxs|adsterra|adxpansion|adnium|aniview|bidswitch|bumper|campaign|clickadu|commercial|connatix|creative|criteo|doubleclick|ero-?advertising|exoclick|exosrv|flashtalking|googlesyndication|googleadservices|imasdk|innovid|juicyads|lkqd|magsrv|mid-?roll|openx|outstream|popads|post-?roll|pre-?roll|pubmatic|realsrv|rubiconproject|skip-?ad|sponsor|sponsored|spotx|springserve|teads|telemetry|beacon|pixel|track(?:er|ing)?|trafficfactory|trafficjunky|tsyndicate|vast|vidoomy|vmap|vpaid|yieldmo|adtag|adunit|ad_?media|ad_?src|ad_?source)([/_.-]|$)",
+        "(^|[/_.-])(ads?|adserver|adserve|adservice|adsystem|advert|adverts|advertising|advertisement|adnxs|adsterra|adxpansion|adnium|aniview|bidswitch|bumper|clickadu|connatix|criteo|doubleclick|ero-?advertising|exoclick|exosrv|flashtalking|googlesyndication|googleadservices|imasdk|innovid|juicyads|lkqd|magsrv|mid-?roll|openx|outstream|popads|post-?roll|pre-?roll|pubmatic|realsrv|rubiconproject|skip-?ad|spotx|springserve|teads|trafficfactory|trafficjunky|tsyndicate|vast|vidoomy|vmap|vpaid|yieldmo|adtag|adunit|ad_?media|ad_?src|ad_?source)([/_.-]|$)",
         RegexOption.IGNORE_CASE
     )
 
@@ -55,8 +58,16 @@ object BlockedSites {
         RegexOption.IGNORE_CASE
     )
 
+    // HARD: these are never the video a person wants (image strips, hover sprites, storyboards).
     private val previewPathRegex = Regex(
-        "(^|[/_.-])(previews?|thumbs?|thumbnails?|hover|teaser|teasers|trailers?|promo|intro|outro|sample|mediabook|storyboards?|sprites?|mosaic|poster|animated|loop|gifv?|vthumb|flipbook|snippet|p_vid|preview_vid|lowres|160p|180p)([/_.-]|$)",
+        "(^|[/_.-])(thumbs?|thumbnails?|storyboards?|sprites?|mosaic|vthumb|flipbook|hover|poster|preview_vid|p_vid|lowres|160p|180p)([/_.-]|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    // SOFT: trailers / teasers / intros can be real content too. They are ranked LOWER but still shown
+    // in the "other videos" list instead of being thrown away.
+    private val softPreviewRegex = Regex(
+        "(^|[/_.-])(previews?|teasers?|trailers?|promo|promos|intro|outro|sample|snippet|loop|gifv?|animated|mediabook)([/_.-]|$)",
         RegexOption.IGNORE_CASE
     )
 
@@ -205,15 +216,10 @@ object BlockedSites {
         return false
     }
 
-    /**
-     * Checks if a resolved stream is likely a 5-45s pre-roll/bumper ad or preview loop.
-     */
-    fun isLikelyShortAdOrPreview(url: String?, durationSec: Long, sizeBytes: Long, hasLongAlternative: Boolean): Boolean {
-        if (isAdOrPreviewUrl(url)) return true
-        if (durationSec in 1L..45L && hasLongAlternative) return true
-        if (durationSec in 1L..35L && sizeBytes in 1L..8_000_000L) return true
-        if (sizeBytes in 1L..1_500_000L && hasLongAlternative) return true
-        return false
+    /** Soft hint only: used to demote (never to delete) a candidate in ranking. */
+    fun isSoftPreviewHint(rawUrl: String?): Boolean {
+        val uri = parseHttpUri(rawUrl) ?: return false
+        return softPreviewRegex.containsMatchIn(uri.encodedPath.orEmpty())
     }
 
     fun evaluate(vararg urls: String?): SafetyResult {

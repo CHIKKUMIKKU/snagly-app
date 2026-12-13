@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -42,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -237,6 +239,9 @@ fun HomePermissionsScreen(
                 }
 
                 quickFetch.videoInfo?.let { info ->
+                    val allVideos = listOf(info.copy(alternatives = emptyList())) + info.alternatives
+                    val selected = remember(info) { mutableIntStateOf(0) }
+                    val activeInfo = allVideos[selected.intValue.coerceIn(0, allVideos.lastIndex)]
                     Text(
                         text = info.title,
                         style = MaterialTheme.typography.bodyMedium,
@@ -244,6 +249,33 @@ fun HomePermissionsScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (allVideos.size > 1) {
+                        Text(
+                            text = "${allVideos.size} videos found - pick the one you want:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            allVideos.forEachIndexed { i, v ->
+                                FilterChip(
+                                    selected = i == selected.intValue,
+                                    onClick = { selected.intValue = i },
+                                    label = { Text(describeVideo(i, v)) }
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = describeVideo(0, activeInfo),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = "Tap any resolution to download in background:",
                         style = MaterialTheme.typography.bodySmall,
@@ -255,9 +287,9 @@ fun HomePermissionsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        info.qualities.forEach { option ->
+                        activeInfo.qualities.forEach { option ->
                             AssistChip(
-                                onClick = { onEnqueueQuality(info, option) },
+                                onClick = { onEnqueueQuality(activeInfo, option) },
                                 label = { Text(option.label) }
                             )
                         }

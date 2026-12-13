@@ -146,6 +146,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         titleHint: String?,
         thumbHint: String?,
         captured: List<com.snagly.app.data.BackgroundWebSniffer.SniffedStream>,
+        players: List<com.snagly.app.domain.PlayerState>,
         onStage: ((String) -> Unit)? = null
     ): Result<FetchedVideoInfo> = runCatching {
         app.extractor.resolveCapturedStreams(
@@ -153,6 +154,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             titleHint = titleHint,
             thumbHint = thumbHint,
             captured = captured,
+            players = players,
             onStage = onStage
         )
     }

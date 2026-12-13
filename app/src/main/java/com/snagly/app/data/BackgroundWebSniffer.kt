@@ -18,6 +18,9 @@ import android.webkit.WebViewClient
 import com.snagly.app.domain.BlockedSites
 import com.snagly.app.domain.MediaStreamKind
 import com.snagly.app.domain.Mp4BoxProbe
+import com.snagly.app.domain.PlayerState
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -50,7 +53,11 @@ object BackgroundWebSniffer {
         val cookies: String? = null,
         val fromPlayer: Boolean = false,
         val isMainPlayer: Boolean = false,
-        val isExtensionlessEndpoint: Boolean = false
+        val isExtensionlessEndpoint: Boolean = false,
+        val inAdContext: Boolean = false,
+        val isPlaying: Boolean = false,
+        val areaPct: Int = 0,
+        val isPreviewLike: Boolean = false
     )
 
     data class SniffResult(
@@ -58,8 +65,106 @@ object BackgroundWebSniffer {
         val title: String?,
         val thumbnailUrl: String?,
         val streams: List<SniffedStream>,
-        val iframes: List<String> = emptyList()
+        val iframes: List<String> = emptyList(),
+        val players: List<PlayerState> = emptyList()
     )
+
+    /** One item reported by the JS side (network hooks or <video> telemetry). */
+    data class MediaReport(
+        val url: String,
+        val forcedKind: MediaStreamKind?,
+        val hintHeight: Int,
+        val durationSec: Long,
+        val fromPlayer: Boolean,
+        val isMain: Boolean,
+        val inAd: Boolean,
+        val playing: Boolean,
+        val areaPct: Int,
+        val preview: Boolean,
+        val telemetry: Boolean
+    )
+
+    fun parseMediaReports(json: String): List<MediaReport> {
+        val out = ArrayList<MediaReport>()
+        runCatching {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val u = o.optString("url")
+                if (u.isBlank()) continue
+                val forced = when (o.optString("kind").lowercase()) {
+                    "hls" -> MediaStreamKind.HLS
+                    "dash" -> MediaStreamKind.DASH
+                    "mp4" -> MediaStreamKind.MP4
+                    else -> null
+                }
+                out.add(
+                    MediaReport(
+                        url = u,
+                        forcedKind = forced,
+                        hintHeight = o.optInt("h", 0),
+                        durationSec = o.optLong("dur", 0L),
+                        fromPlayer = o.optBoolean("fromPlayer", false),
+                        isMain = o.optBoolean("isMain", false),
+                        inAd = o.optBoolean("inAd", false),
+                        playing = o.optBoolean("playing", false),
+                        areaPct = o.optInt("area", 0),
+                        preview = o.optBoolean("preview", false),
+                        telemetry = o.optBoolean("t", false)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun parsePlayerStates(json: String): List<PlayerState> {
+        val out = ArrayList<PlayerState>()
+        runCatching {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val key = o.optString("key")
+                if (key.isBlank()) continue
+                val rawUrl = o.optString("url").trim()
+                out.add(
+                    PlayerState(
+                        key = key,
+                        url = rawUrl.takeIf { it.startsWith("http", true) },
+                        frameUrl = o.optString("frame").takeIf { it.startsWith("http", true) },
+                        durationSec = o.optLong("dur", 0L),
+                        widthPx = o.optInt("w", 0),
+                        heightPx = o.optInt("h", 0),
+                        areaPct = o.optInt("area", 0),
+                        playing = o.optBoolean("playing", false),
+                        playedSec = o.optDouble("played", 0.0),
+                        inAd = o.optBoolean("inAd", false),
+                        previewLike = o.optBoolean("preview", false),
+                        isBlob = o.optBoolean("blob", false)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun mergePlayerStates(into: MutableMap<String, PlayerState>, incoming: List<PlayerState>) {
+        for (p in incoming) {
+            if (BlockedSites.isAdNetworkHost(p.frameUrl) || BlockedSites.isAdNetworkHost(p.url)) continue
+            val prev = into[p.key]
+            into[p.key] = if (prev == null) p else p.copy(
+                playedSec = maxOf(prev.playedSec, p.playedSec),
+                durationSec = if (p.durationSec > 0L) p.durationSec else prev.durationSec,
+                heightPx = if (p.heightPx > 0) p.heightPx else prev.heightPx,
+                widthPx = if (p.widthPx > 0) p.widthPx else prev.widthPx,
+                areaPct = if (p.areaPct > 0) p.areaPct else prev.areaPct
+            )
+        }
+    }
+
+    /** True when this DOM-level report (not an ad / preview / hidden element) is the real player. */
+    fun isWeakContext(s: SniffedStream): Boolean =
+        s.inAdContext || s.isPreviewLike || BlockedSites.isSoftPreviewHint(s.url)
 
     val skipExtRegex = Regex(
         """\.(?:js|css|png|jpe?g|gif|gifv|webp|apng|avif|svg|ico|woff2?|ttf|eot|ts|m4s|cmfv|cmfa|vtt|srt|ass|ssa|ttml|wasm)(?:[?#]|$)""",
@@ -94,6 +199,12 @@ object BackgroundWebSniffer {
         val pageFinished = AtomicBoolean(false)
         val pageFinishedAt = AtomicReference(0L)
         val firstMainMediaAt = AtomicReference(0L)
+        val playerMap = ConcurrentHashMap<String, PlayerState>()
+
+        fun adActive(): Boolean = playerMap.values.any { it.playing && it.inAd }
+        fun mainPlaying(): Boolean = playerMap.values.any {
+            it.playing && !it.inAd && !it.previewLike && it.durationSec > 0L
+        }
 
         fun recordCandidate(
             rawUrl: String,
@@ -105,7 +216,12 @@ object BackgroundWebSniffer {
             userAgent: String? = null,
             fromPlayer: Boolean = false,
             isMainPlayer: Boolean = false,
-            isExtensionless: Boolean = false
+            isExtensionless: Boolean = false,
+            inAd: Boolean = false,
+            playing: Boolean = false,
+            areaPct: Int = 0,
+            preview: Boolean = false,
+            telemetry: Boolean = false
         ) {
             val clean = rawUrl.trim().replace("&amp;", "&")
             if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true)) return
@@ -137,7 +253,11 @@ object BackgroundWebSniffer {
                         cookies = cookieStr,
                         fromPlayer = fromPlayer,
                         isMainPlayer = isMainPlayer,
-                        isExtensionlessEndpoint = isExtensionless
+                        isExtensionlessEndpoint = isExtensionless,
+                        inAdContext = inAd,
+                        isPlaying = playing,
+                        areaPct = areaPct,
+                        isPreviewLike = preview
                     )
                 } else {
                     prev.copy(
@@ -147,17 +267,14 @@ object BackgroundWebSniffer {
                         origin = prev.origin ?: pageOrig,
                         cookies = prev.cookies ?: cookieStr,
                         fromPlayer = prev.fromPlayer || fromPlayer,
-                        isMainPlayer = prev.isMainPlayer || isMainPlayer,
-                        isExtensionlessEndpoint = prev.isExtensionlessEndpoint || isExtensionless
+                        isMainPlayer = if (telemetry) isMainPlayer else (prev.isMainPlayer || isMainPlayer),
+                        isExtensionlessEndpoint = prev.isExtensionlessEndpoint || isExtensionless,
+                        inAdContext = if (telemetry) inAd else prev.inAdContext,
+                        isPlaying = if (telemetry) playing else prev.isPlaying,
+                        areaPct = maxOf(prev.areaPct, areaPct),
+                        isPreviewLike = if (telemetry) preview else prev.isPreviewLike
                     )
                 }
-            }
-
-            val looksShortAd = durationSec in 1L..45L && kind == MediaStreamKind.MP4
-            val strongMain = !looksShortAd && !isExtensionless &&
-                (kind == MediaStreamKind.HLS || kind == MediaStreamKind.DASH || durationSec > 45L || isMainPlayer)
-            if (strongMain) {
-                firstMainMediaAt.compareAndSet(0L, System.currentTimeMillis())
             }
         }
 
@@ -185,34 +302,30 @@ object BackgroundWebSniffer {
             val bridge = object {
                 @JavascriptInterface
                 fun onMedia(jsonArrayStr: String) {
-                    runCatching {
-                        val arr = JSONArray(jsonArrayStr)
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            val u = obj.optString("url")
-                            val kindStr = obj.optString("kind")
-                            val forced = when (kindStr.lowercase()) {
-                                "hls" -> MediaStreamKind.HLS
-                                "dash" -> MediaStreamKind.DASH
-                                "mp4" -> MediaStreamKind.MP4
-                                else -> null
-                            }
-                            val h = obj.optInt("h", 0)
-                            val dur = obj.optLong("dur", 0L)
-                            val fromPlayer = obj.optBoolean("fromPlayer", false)
-                            val isMain = obj.optBoolean("isMain", false)
-                            val extless = forced == null && classifyUrlKind(u) == null && isPotentialStreamEndpoint(u)
-                            recordCandidate(
-                                rawUrl = u,
-                                forcedKind = forced,
-                                hintHeight = h,
-                                durationSec = dur,
-                                fromPlayer = fromPlayer,
-                                isMainPlayer = isMain,
-                                isExtensionless = extless
-                            )
-                        }
+                    for (r in parseMediaReports(jsonArrayStr)) {
+                        // A <video>'s own currentSrc IS media even without a file extension (token URLs, /stream?id=...)
+                        val extless = r.forcedKind == null && classifyUrlKind(r.url) == null &&
+                            (r.telemetry || isPotentialStreamEndpoint(r.url))
+                        recordCandidate(
+                            rawUrl = r.url,
+                            forcedKind = r.forcedKind,
+                            hintHeight = r.hintHeight,
+                            durationSec = r.durationSec,
+                            fromPlayer = r.fromPlayer,
+                            isMainPlayer = r.isMain,
+                            isExtensionless = extless,
+                            inAd = r.inAd,
+                            playing = r.playing,
+                            areaPct = r.areaPct,
+                            preview = r.preview,
+                            telemetry = r.telemetry
+                        )
                     }
+                }
+
+                @JavascriptInterface
+                fun onPlayers(jsonArrayStr: String) {
+                    mergePlayerStates(playerMap, parsePlayerStates(jsonArrayStr))
                 }
 
                 @JavascriptInterface
@@ -241,6 +354,7 @@ object BackgroundWebSniffer {
             }
 
             webView.addJavascriptInterface(bridge, "SnaglyAndroid")
+            installDocumentStartHooks(webView)
             webView.webChromeClient = object : WebChromeClient() {
                 override fun onCreateWindow(
                     view: WebView?,
@@ -340,24 +454,35 @@ object BackgroundWebSniffer {
                 if (ticks % 3 == 0) {
                     webView.evaluateJavascript(INJECT_HOOK_JS, null)
                     webView.evaluateJavascript(PROBE_DOM_JS, null)
+                    webView.evaluateJavascript(ACTIVATE_PLAYER_JS, null)
                 }
 
                 val now = System.currentTimeMillis()
+
+                // A "settled" main stream = adaptive stream or a real player element that is NOT an ad / preview.
+                val settled = candidates.values.any { c ->
+                    !isWeakContext(c) &&
+                        (c.isMainPlayer || c.isPlaying ||
+                            (!c.isExtensionlessEndpoint && (c.kind == MediaStreamKind.HLS || c.kind == MediaStreamKind.DASH)))
+                }
+                if (settled) firstMainMediaAt.compareAndSet(0L, now) else firstMainMediaAt.set(0L)
                 val mainHit = firstMainMediaAt.get()
 
                 if (!secondTapDone && mainHit == 0L && now - startedAt >= 3_200L) {
                     secondTapDone = true
                     dispatchCenterTap(webView)
                     webView.evaluateJavascript(PROBE_DOM_JS, null)
+                    webView.evaluateJavascript(ACTIVATE_PLAYER_JS, null)
                 }
 
-                // Exit early ONLY once a confirmed main (non-short-ad) stream has settled
-                if (mainHit > 0L && now - mainHit >= 2_400L) {
+                // Never leave while an ad is still playing: the real video starts after it.
+                // Exit early only when a real player is confirmed playing, or the stream has been stable for 5s.
+                if (mainHit > 0L && !adActive() && now - mainHit >= 2_400L &&
+                    (mainPlaying() || now - mainHit >= 5_000L)
+                ) {
                     break
                 }
 
-                // If wrapper page finished loading, only yielded embed iframes and no direct streams,
-                // exit promptly (~3.8s post-load) so VideoExtractor can sniff the iframe directly.
                 val finishedTime = pageFinishedAt.get()
                 if (finishedTime > 0L &&
                     mainHit == 0L &&
@@ -386,7 +511,8 @@ object BackgroundWebSniffer {
                 title = titleRef.get(),
                 thumbnailUrl = thumbRef.get(),
                 streams = candidates.values.toList(),
-                iframes = rankedIframes
+                iframes = rankedIframes,
+                players = playerMap.values.toList()
             )
         } finally {
             runCatching {
@@ -394,6 +520,18 @@ object BackgroundWebSniffer {
                 webView.loadUrl("about:blank")
                 webView.removeJavascriptInterface("SnaglyAndroid")
                 webView.destroy()
+            }
+        }
+    }
+
+    /**
+     * Installs the network + <video> hooks in EVERY frame (including cross-origin embed iframes)
+     * before any page script runs. Falls back silently to evaluateJavascript injection on old WebViews.
+     */
+    fun installDocumentStartHooks(webView: WebView) {
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(webView, INJECT_HOOK_JS, setOf("*"))
             }
         }
     }
@@ -470,8 +608,11 @@ object BackgroundWebSniffer {
               var fresh = [];
               for (var i = 0; i < arr.length; i++) {
                 var item = arr[i];
-                if (!item || !item.url || seen[item.url] || isAdText(item.url)) continue;
-                seen[item.url] = true;
+                if (!item || !item.url || isAdText(item.url)) continue;
+                var sk = item.url;
+                if (item.t) sk += '|' + (item.inAd ? 1 : 0) + (item.isMain ? 1 : 0) + (item.playing ? 1 : 0) + (item.dur > 0 ? 1 : 0) + (item.h > 0 ? 1 : 0) + (item.preview ? 1 : 0);
+                if (seen[sk]) continue;
+                seen[sk] = true;
                 fresh.push(item);
               }
               if (fresh.length) {
@@ -562,18 +703,103 @@ object BackgroundWebSniffer {
                 return oSend.apply(this, arguments);
               };
             }
+            // ===== <video> telemetry: what is REALLY playing (works in every frame) =====
+            var AD_TOKEN = /(?:^|[\s_-])(?:ads?|advert(?:isement|ising)?s?|preroll|midroll|postroll|vast|vpaid|ima-ad-container|ad-container|jw-flag-ads|video-ads?|googleads?|google_ads[a-z0-9_]*)(?:$|[\s_-])/i;
+            function elClasses(a) {
+              var c = a.className;
+              if (c && typeof c !== 'string' && c.baseVal !== undefined) c = c.baseVal;
+              return (typeof c === 'string' ? c : '') + ' ' + (a.id || '');
+            }
+            function inAdContext(v) {
+              var a = v, depth = 0;
+              while (a && a.nodeType === 1 && depth < 6) {
+                if (a === document.body || a === document.documentElement) break;
+                if (AD_TOKEN.test(elClasses(a))) return true;
+                if (a.getAttribute && a.getAttribute('data-ad-playing') === 'true') return true;
+                a = a.parentElement;
+                depth++;
+              }
+              return false;
+            }
+            function areaOf(v) {
+              try {
+                var r = v.getBoundingClientRect();
+                var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+                var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+                var cs = window.getComputedStyle ? window.getComputedStyle(v) : null;
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return 0;
+                var pct = Math.round(100 * (r.width * r.height) / (vw * vh));
+                return Math.max(0, Math.min(100, pct));
+              } catch (e) { return 0; }
+            }
+            function snap(v, idx) {
+              var src = v.currentSrc || v.src || '';
+              var isBlob = /^blob:/i.test(src);
+              var dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+              var ap = areaOf(v);
+              var inAd = inAdContext(v);
+              var hasLoop = !!(v.loop || (v.hasAttribute && v.hasAttribute('loop')));
+              var attrMuted = !!(v.defaultMuted || (v.hasAttribute && v.hasAttribute('muted')));
+              var preview = !inAd && ((attrMuted && hasLoop && !v.controls && ap < 25) || (ap > 0 && ap < 4 && !v.controls));
+              var playing = !v.paused && !v.ended && v.readyState > 2;
+              return {
+                key: idx + '|' + (isBlob ? 'blob' : src),
+                url: isBlob ? '' : src,
+                blob: isBlob,
+                frame: location.href,
+                dur: dur > 0 ? Math.max(1, Math.round(dur)) : 0,
+                w: v.videoWidth || 0,
+                h: v.videoHeight || 0,
+                area: ap,
+                playing: playing,
+                played: v.currentTime || 0,
+                inAd: inAd,
+                preview: preview,
+                isMain: !inAd && !preview && ap >= 6
+              };
+            }
+            function reportPlayers() {
+              try {
+                var bridge = window.SnaglyAndroid;
+                if (!bridge) return;
+                var vids = document.querySelectorAll('video');
+                if (!vids.length) return;
+                var states = [], media = [];
+                for (var i = 0; i < vids.length && i < 12; i++) {
+                  var st = snap(vids[i], i);
+                  states.push(st);
+                  if (st.url && /^https?:/i.test(st.url) && !isAdText(st.url)) {
+                    media.push({ url: st.url, kind: '', h: st.h, dur: st.dur, fromPlayer: true, isMain: st.isMain, inAd: st.inAd, playing: st.playing, area: st.area, preview: st.preview, t: true });
+                  }
+                }
+                if (bridge.onPlayers) bridge.onPlayers(JSON.stringify(states));
+                if (media.length) report(media);
+              } catch (e) {}
+            }
+            window.__snaglyReportPlayers = reportPlayers;
+            window.__snaglySnapshot = snap;
+            var pend = null, tuAt = 0;
+            function soon() {
+              if (pend) return;
+              pend = setTimeout(function() { pend = null; reportPlayers(); }, 250);
+            }
+            var evs = ['loadedmetadata', 'durationchange', 'playing', 'pause', 'ended', 'emptied', 'loadstart', 'seeked'];
+            for (var ei = 0; ei < evs.length; ei++) {
+              document.addEventListener(evs[ei], function(e) {
+                try { if (e && e.target && e.target.tagName === 'VIDEO') soon(); } catch (x) {}
+              }, true);
+            }
+            document.addEventListener('timeupdate', function(e) {
+              try {
+                var now = Date.now();
+                if (now - tuAt > 1500 && e && e.target && e.target.tagName === 'VIDEO') { tuAt = now; soon(); }
+              } catch (x) {}
+            }, true);
+            setInterval(reportPlayers, 1500);
             if (window.HTMLMediaElement && window.HTMLMediaElement.prototype) {
               var oPlay = window.HTMLMediaElement.prototype.play;
               window.HTMLMediaElement.prototype.play = function() {
-                try {
-                  var v = this;
-                  var isAdBox = v.closest && v.closest('[class*="ad-playing"],[class*="ad-showing"],[class*="is-ad"],[class*="vjs-ad"],[class*="jw-flag-ads"],[data-ad-playing="true"],[class*="ima-"],[class*="vast"]');
-                  var dur = isFinite(v.duration) ? Math.round(v.duration) : 0;
-                  var src = v.currentSrc || v.src || '';
-                  if (src && /^https?:/i.test(src) && !isAdBox) {
-                    report([{ url: src, kind: '', h: v.videoHeight || 0, dur: dur, fromPlayer: true, isMain: dur === 0 || dur > 45 }]);
-                  }
-                } catch(e) {}
+                try { soon(); } catch (e) {}
                 return oPlay.apply(this, arguments);
               };
             }
@@ -633,33 +859,14 @@ object BackgroundWebSniffer {
               window.SnaglyAndroid.onIframes(JSON.stringify(iframeOut));
             }
 
-            // Click "Skip Ad" buttons if visible to advance pre-roll into main stream
-            var skipSels = ['.vjs-skip-button', '.ytp-ad-skip-button', '.jw-skip', '[class*="skip-ad" i]', '[class*="skipAd" i]', '[class*="skip_ad" i]', '[aria-label*="skip" i]'];
-            for (var sk = 0; sk < skipSels.length; sk++) {
-              try {
-                var sb = document.querySelector(skipSels[sk]);
-                if (sb && !sb.disabled) sb.click();
-              } catch(e) {}
-            }
-
+            if (window.__snaglyReportPlayers) { try { window.__snaglyReportPlayers(); } catch(e) {} }
             var vids = document.querySelectorAll('video');
             for (var i = 0; i < vids.length; i++) {
               var v = vids[i];
-              var isAdBox = !!(v.closest && v.closest('[class*="ad-playing"],[class*="ad-showing"],[class*="is-ad"],[class*="vjs-ad"],[class*="jw-flag-ads"],[data-ad-playing="true"],[class*="ima-"],[class*="vast"],[id*="vast"],[id*="preroll"]'));
+              var st = window.__snaglySnapshot ? window.__snaglySnapshot(v, i) : null;
+              if (st && st.inAd) continue;
+              var isMain = st ? st.isMain : false;
               var dur = isFinite(v.duration) ? v.duration : 0;
-              var isMutedLoopPreview = (v.muted && v.loop && dur > 0 && dur <= 35);
-              if (isAdBox || isMutedLoopPreview) {
-                try {
-                  v.muted = true;
-                  if (dur > 1 && dur <= 42) v.currentTime = Math.max(0, dur - 0.15);
-                } catch(e) {}
-                continue;
-              }
-              try {
-                v.muted = true;
-                if (v.paused) v.play().catch(function(){});
-              } catch(e) {}
-              var isMain = dur === 0 || dur > 45;
               if (v.currentSrc) add(v.currentSrc, v.videoHeight || 0, dur, true, isMain);
               if (v.src) add(v.src, v.videoHeight || 0, dur, true, isMain);
               var srcs = v.querySelectorAll('source');
@@ -669,15 +876,6 @@ object BackgroundWebSniffer {
                 var mh = /(\d{3,4})/.exec(lbl);
                 add(s.src || s.getAttribute('src'), mh ? parseInt(mh[1], 10) : 0, dur, true, isMain);
               }
-            }
-
-            // Trigger player play overlays
-            var playSels = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', '[class*="play-btn"]', '[class*="playBtn"]', '[class*="play-icon"]', '[aria-label*="Play" i]'];
-            for (var k = 0; k < playSels.length; k++) {
-              try {
-                var b = document.querySelector(playSels[k]);
-                if (b) b.click();
-              } catch(e) {}
             }
 
             // Extract from JWPlayer / VideoJS runtime state
@@ -693,7 +891,7 @@ object BackgroundWebSniffer {
                       var srcObj = jsources[sIdx];
                       if (srcObj && srcObj.file) {
                         var jh = srcObj.height || (/\d{3,4}/.exec(srcObj.label || '') ? parseInt(/\d{3,4}/.exec(srcObj.label)[0], 10) : 0);
-                        add(srcObj.file, jh, jdur, true, jdur === 0 || jdur > 45);
+                        add(srcObj.file, jh, jdur, true, true);
                       }
                     }
                   }
@@ -708,7 +906,7 @@ object BackgroundWebSniffer {
                   var vdur = (vpl.duration && isFinite(vpl.duration())) ? vpl.duration() : 0;
                   var cs = vpl.currentSources ? vpl.currentSources() : [];
                   for (var vs = 0; vs < cs.length; vs++) {
-                    if (cs[vs] && cs[vs].src) add(cs[vs].src, 0, vdur, true, vdur === 0 || vdur > 45);
+                    if (cs[vs] && cs[vs].src) add(cs[vs].src, 0, vdur, true, true);
                   }
                 }
               }
@@ -746,6 +944,54 @@ object BackgroundWebSniffer {
             if (out.length && window.SnaglyAndroid) {
               window.SnaglyAndroid.onMedia(JSON.stringify(out));
             }
+          } catch(e) {}
+        })();
+    """.trimIndent()
+
+    /**
+     * Headless-sniffer ONLY (never injected into the user's visible browser):
+     * mutes + starts the player, clicks play overlays and "Skip Ad" buttons so the real video starts.
+     * It never seeks a video unless the player itself flags that an ad is playing right now.
+     */
+    val ACTIVATE_PLAYER_JS: String = """
+        (function() {
+          try {
+            var skipSels = ['.vjs-skip-button', '.ytp-ad-skip-button', '.jw-skip', '[class*="skip-ad" i]', '[class*="skipAd" i]', '[class*="skip_ad" i]', '[class*="ad-skip" i]', '[aria-label*="skip ad" i]'];
+            for (var sk = 0; sk < skipSels.length; sk++) {
+              try {
+                var sb = document.querySelector(skipSels[sk]);
+                if (sb && !sb.disabled) sb.click();
+              } catch(e) {}
+            }
+            function adPlayingNow(v) {
+              var a = v, d = 0;
+              while (a && a.nodeType === 1 && d < 6) {
+                var c = (typeof a.className === 'string') ? a.className : '';
+                if (/(?:^|\s)(?:vjs-ad-playing|jw-flag-ads|ad-showing|ad-interrupting)(?:\s|$)/i.test(c)) return true;
+                a = a.parentElement;
+                d++;
+              }
+              return false;
+            }
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {
+              var v = vids[i];
+              try { v.muted = true; } catch(e) {}
+              var dur = isFinite(v.duration) ? v.duration : 0;
+              if (adPlayingNow(v)) {
+                try { if (dur > 1 && dur <= 60) v.currentTime = Math.max(0, dur - 0.1); } catch(e) {}
+                continue;
+              }
+              try { if (v.paused && !v.ended) { var pr = v.play(); if (pr && pr.catch) pr.catch(function(){}); } } catch(e) {}
+            }
+            var playSels = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', '[class*="play-btn"]', '[class*="playBtn"]', '[class*="play-icon"]', '[aria-label*="Play" i]'];
+            for (var k = 0; k < playSels.length; k++) {
+              try {
+                var b = document.querySelector(playSels[k]);
+                if (b) b.click();
+              } catch(e) {}
+            }
+            if (window.__snaglyReportPlayers) window.__snaglyReportPlayers();
           } catch(e) {}
         })();
     """.trimIndent()

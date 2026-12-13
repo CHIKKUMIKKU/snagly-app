@@ -18,6 +18,18 @@ object Mp4BoxProbe {
         return standardTiers.firstOrNull { height >= (it * 0.94f).roundToInt() } ?: height
     }
 
+    /** Last-resort resolution estimate for HLS variants that publish BANDWIDTH but no RESOLUTION. */
+    fun tierFromBandwidth(bps: Long): Int = when {
+        bps <= 0L -> 0
+        bps >= 14_000_000L -> 2160
+        bps >= 8_000_000L -> 1440
+        bps >= 3_600_000L -> 1080
+        bps >= 1_900_000L -> 720
+        bps >= 900_000L -> 480
+        bps >= 450_000L -> 360
+        else -> 240
+    }
+
     fun labelForHeight(height: Int): String {
         val snapped = snapTier(height)
         return when {

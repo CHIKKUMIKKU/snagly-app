@@ -8,6 +8,7 @@ import com.snagly.app.domain.FetchedVideoInfo
 import com.snagly.app.domain.HlsDashParser
 import com.snagly.app.domain.JsUnpacker
 import com.snagly.app.domain.MediaStreamKind
+import com.snagly.app.domain.PlayerState
 import com.snagly.app.domain.Mp4BoxProbe
 import com.snagly.app.domain.VideoQualityOption
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +41,12 @@ class VideoExtractor(
 ) {
 
     class SafetyBlockedException(message: String) : Exception(message)
+
+    private companion object {
+        // Real video files can be tiny (a 1-2 second clip is only a few KB). Anything with a valid container
+        // header is accepted; this only filters out empty / error responses.
+        const val MIN_MEDIA_BYTES = 4_096L
+    }
 
     private data class RequestHeaders(
         val referer: String? = null,
@@ -100,6 +107,7 @@ class VideoExtractor(
         val discoveredIframes = LinkedHashSet<String>()
 
         var earlyResult: FetchedVideoInfo? = null
+        val playerMap = HashMap<String, PlayerState>()
 
         runCatching {
             executeWithHeaderFallback(trimmedUrl, initialHeaders) { resp ->
@@ -211,6 +219,7 @@ class VideoExtractor(
             }
             discovered.addAll(sniffed.streams)
             discoveredIframes.addAll(sniffed.iframes)
+            BackgroundWebSniffer.mergePlayerStates(playerMap, sniffed.players)
 
             // 3b. Cross-origin iframe recursion in WebView (essential for westream.watch & multi-embed wrappers)
             if (!hasConfirmedMainStream(discovered) && discoveredIframes.isNotEmpty()) {
@@ -227,6 +236,7 @@ class VideoExtractor(
                         onStage = onStage
                     )
                     discovered.addAll(subSniff.streams)
+                    BackgroundWebSniffer.mergePlayerStates(playerMap, subSniff.players)
 
                     if (!hasConfirmedMainStream(discovered) && subSniff.iframes.isNotEmpty()) {
                         for (nestedIframe in subSniff.iframes.take(2)) {
@@ -240,6 +250,7 @@ class VideoExtractor(
                                 onStage = onStage
                             )
                             discovered.addAll(deepSniff.streams)
+                            BackgroundWebSniffer.mergePlayerStates(playerMap, deepSniff.players)
                             if (hasConfirmedMainStream(discovered)) break
                         }
                     }
@@ -268,6 +279,7 @@ class VideoExtractor(
 
         buildBestMainVideoInfo(
             probes = resolvedProbes,
+            players = playerMap.values.toList(),
             pageUrl = finalPageUrl,
             title = (pageTitle ?: fallbackTitle).ifBlank { "Snagly Video" },
             thumbnailUrl = pageThumb
@@ -283,6 +295,7 @@ class VideoExtractor(
         titleHint: String?,
         thumbHint: String?,
         captured: List<BackgroundWebSniffer.SniffedStream>,
+        players: List<PlayerState> = emptyList(),
         onStage: ((String) -> Unit)? = null
     ): FetchedVideoInfo = withContext(Dispatchers.IO) {
         val safety = BlockedSites.evaluate(pageUrl)
@@ -310,22 +323,30 @@ class VideoExtractor(
             return@withContext fetchMetadata(pageUrl, onStage)
         }
 
-        // If browser only caught a <=45s pre-roll MP4 while real embed video hasn't been scanned yet, run full detector
-        val onlyShortClips = resolvedProbes.all {
-            it.info.durationSec in 1L..45L && it.cand.kind == MediaStreamKind.MP4
-        }
-        if (onlyShortClips) {
+        // Only re-scan when everything the browser caught looks like an ad / trailer / hover preview
+        // (judged by page context, never by how long the video is).
+        val onlyWeak = resolvedProbes.all { BackgroundWebSniffer.isWeakContext(it.cand) } &&
+            players.none { !it.inAd && !it.previewLike && it.durationSec > 0L }
+        if (onlyWeak) {
             val fallbackScan = runCatching { fetchMetadata(pageUrl, onStage) }.getOrNull()
-            if (fallbackScan != null &&
-                (fallbackScan.durationSec > 45L ||
-                    fallbackScan.qualities.any { !it.isAudioOnly && (it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH) })
-            ) {
-                return@withContext fallbackScan
+            if (fallbackScan != null) {
+                return@withContext fallbackScan.copy(
+                    alternatives = (fallbackScan.alternatives + buildBestMainVideoInfo(
+                        probes = resolvedProbes,
+                        players = players,
+                        pageUrl = pageUrl,
+                        title = fallbackTitle,
+                        thumbnailUrl = thumbHint
+                    ).let { listOf(it.copy(alternatives = emptyList())) + it.alternatives }).distinctBy { alt ->
+                        alt.qualities.firstOrNull()?.streamUrl
+                    }.take(6)
+                )
             }
         }
 
         buildBestMainVideoInfo(
             probes = resolvedProbes,
+            players = players,
             pageUrl = pageUrl,
             title = fallbackTitle,
             thumbnailUrl = thumbHint
@@ -344,15 +365,18 @@ class VideoExtractor(
                     !BackgroundWebSniffer.skipExtRegex.containsMatchIn(it.url)
             }
             .sortedWith(
-                compareByDescending<BackgroundWebSniffer.SniffedStream> {
-                    !it.isExtensionlessEndpoint && (it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH)
-                }.thenByDescending { it.isMainPlayer }
-                    .thenByDescending { it.durationSec }
+                compareByDescending<BackgroundWebSniffer.SniffedStream> { !BackgroundWebSniffer.isWeakContext(it) }
+                    .thenByDescending { it.isPlaying }
+                    .thenByDescending {
+                        !it.isExtensionlessEndpoint && (it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH)
+                    }
+                    .thenByDescending { it.isMainPlayer }
+                    .thenByDescending { it.areaPct }
                     .thenByDescending { it.fromPlayer }
                     .thenByDescending { it.hintHeight }
             )
             .distinctBy { it.url }
-            .take(14)
+            .take(16)
     }
 
     private suspend fun probeCandidatesConcurrently(
@@ -380,8 +404,9 @@ class VideoExtractor(
                     probeSiblingTiers = cand.kind == MediaStreamKind.MP4 && mp4Count <= 1
                 ) ?: return@async null
 
-                val adjustedDur = if (info.durationSec > 0L) info.durationSec else cand.durationSec
-                val finalInfo = if (adjustedDur != info.durationSec) info.copy(durationSec = adjustedDur) else info
+                val enriched = enrichHlsDuration(info, hdrs)
+                val adjustedDur = if (enriched.durationSec > 0L) enriched.durationSec else cand.durationSec
+                val finalInfo = if (adjustedDur != enriched.durationSec) enriched.copy(durationSec = adjustedDur) else enriched
                 val maxBytes = finalInfo.qualities.filter { !it.isAudioOnly }.maxOfOrNull { it.estimatedBytes } ?: 0L
                 CandidateProbe(finalInfo, cand, maxBytes)
             }
@@ -389,91 +414,128 @@ class VideoExtractor(
     }
 
     /**
-     * Port of Snagly Chrome extension's Detect.scoreCandidate + PPHLS.scoreBulkCandidate:
-     * Scores resolved candidates to filter out 15s pre-roll ads/bumpers and return the real main video.
+     * HLS master playlists carry no duration. Read the lightest variant playlist once so we know the
+     * real length of the stream (needed to match it with the <video> element that is actually playing).
      */
-    private fun buildBestMainVideoInfo(
-        probes: List<CandidateProbe>,
-        pageUrl: String,
-        title: String,
-        thumbnailUrl: String?
-    ): FetchedVideoInfo {
-        val hasLongAlternative = probes.any { p ->
-            p.info.durationSec >= 60L ||
-                p.maxBytes >= 15_000_000L ||
-                (p.info.qualities.count { !it.isAudioOnly } >= 2 &&
-                    p.info.qualities.any { it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH })
+    private fun enrichHlsDuration(info: FetchedVideoInfo, headers: RequestHeaders): FetchedVideoInfo {
+        if (info.durationSec > 0L) return info
+        val variant = info.qualities
+            .filter { !it.isAudioOnly && it.kind == MediaStreamKind.HLS }
+            .minByOrNull { if (it.bitrateBps > 0L) it.bitrateBps else Long.MAX_VALUE }
+            ?: return info
+        val text = runCatching { fetchTextWithHeaders(variant.streamUrl, headers) }.getOrNull() ?: return info
+        if (!text.trimStart().startsWith("#EXTM3U", ignoreCase = true)) return info
+        var total = 0.0
+        Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""").findAll(text).forEach {
+            total += it.groupValues[1].toDoubleOrNull() ?: 0.0
         }
+        if (total <= 0.0) return info
+        val live = !text.contains("#EXT-X-ENDLIST", ignoreCase = true)
+        val secs = if (total < 1.0) 1L else Math.round(total)
+        return info.copy(durationSec = secs, isLive = info.isLive || live)
+    }
 
-        val nonAdProbes = probes.filterNot { p ->
-            BlockedSites.isLikelyShortAdOrPreview(
-                url = p.cand.url,
-                durationSec = p.info.durationSec,
-                sizeBytes = p.maxBytes,
-                hasLongAlternative = hasLongAlternative
+    private data class ScoredProbe(val probe: CandidateProbe, val score: Double, val matchedPlayer: Boolean)
+
+    /** The <video> element that is really being watched (not an ad box, not a hover preview). */
+    private fun pickMainPlayer(players: List<PlayerState>): PlayerState? {
+        return players
+            .filter { p ->
+                !p.inAd && !p.previewLike &&
+                    !BlockedSites.isAdNetworkHost(p.frameUrl) && !BlockedSites.isAdNetworkHost(p.url) &&
+                    (p.durationSec > 0L || p.heightPx > 0)
+            }
+            .maxWithOrNull(
+                compareBy<PlayerState> { it.playing }
+                    .thenBy { it.playedSec > 0.5 }
+                    .thenBy { it.areaPct }
+                    .thenBy { it.playedSec }
             )
-        }.ifEmpty { probes }
+    }
 
-        fun scoreProbe(p: CandidateProbe): Double {
-            val dur = p.info.durationSec
-            val videoOpts = p.info.qualities.filter { !it.isAudioOnly }
-            val topOpt = videoOpts.maxByOrNull { it.height }
-            var score = when {
-                dur > 60L -> minOf(dur, 10800L) * 4.5 + 600.0
-                dur > 45L -> dur * 3.5 + 220.0
-                dur > 0L -> dur * 1.2
-                else -> 120.0
-            }
+    private fun scoreProbe(p: CandidateProbe, mainPlayer: PlayerState?): ScoredProbe {
+        val c = p.cand
+        val dur = p.info.durationSec
+        val videoOpts = p.info.qualities.filter { !it.isAudioOnly }
+        val topOpt = videoOpts.maxByOrNull { it.height }
+        val adaptive = videoOpts.any { it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH }
 
-            if (p.info.isLive) score += 200.0
-            val isAdaptive = videoOpts.any { it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH }
-            if (isAdaptive) score += 260.0
-            if (videoOpts.size >= 2) score += 220.0
-            if (p.cand.isMainPlayer) score += 180.0
-            if (p.cand.fromPlayer) score += 90.0
-            if (p.maxBytes > 0L) {
-                score += minOf(p.maxBytes / 1_000_000.0, 250.0) * 1.6
-            }
-            if ((topOpt?.height ?: 0) >= 720) score += 70.0
-            if ((topOpt?.bitrateBps ?: 0L) > 500_000L) score += 40.0
+        var score = 0.0
+        var matched = false
 
-            // Strong penalty for short clips or tiny MP4s whenever a long main stream exists
-            if (hasLongAlternative && dur in 1L..45L) {
-                score *= 0.002
-            } else if (hasLongAlternative && !isAdaptive && p.maxBytes in 1L..6_000_000L) {
-                score *= 0.05
+        if (mainPlayer != null) {
+            val pu = mainPlayer.url
+            if (!pu.isNullOrBlank()) {
+                val sameUrl = pu == c.url || (stemKey(pu).isNotEmpty() && stemKey(pu) == stemKey(c.url))
+                if (sameUrl) {
+                    score += 1200.0
+                    matched = true
+                }
             }
-            return score
+            if (dur > 0L && mainPlayer.durationSec > 0L) {
+                val tol = maxOf(2L, (mainPlayer.durationSec * 0.03).toLong())
+                if (abs(dur - mainPlayer.durationSec) <= tol) {
+                    score += 900.0
+                    matched = true
+                } else if (!matched) {
+                    score -= 150.0
+                }
+            }
         }
 
-        val ranked = nonAdProbes.sortedByDescending { scoreProbe(it) }
-        val winner = ranked.first()
-        val winnerStem = stemKey(winner.cand.url)
-        val winnerHost = BlockedSites.rootHost(Uri.parse(winner.cand.url).host)
+        // Context from the page (ad container / hover preview / visible big player) decides, NOT the length.
+        if (c.inAdContext) score -= 2500.0
+        if (c.isPreviewLike) score -= 700.0
+        if (BlockedSites.isSoftPreviewHint(c.url)) score -= 700.0
+        if (c.isPlaying) score += 260.0
+        if (c.isMainPlayer) score += 220.0
+        if (c.fromPlayer) score += 80.0
+        score += minOf(c.areaPct, 100) * 3.0
+        if (adaptive) score += 180.0
+        if (videoOpts.size >= 2) score += 140.0
+        if ((topOpt?.height ?: 0) >= 720) score += 40.0
+        if (p.info.isLive) score -= 40.0
 
-        // Only merge qualities belonging to the SAME main video (never mix a pre-roll ad's resolution!)
-        val sameVideoProbes = ranked.filter { p ->
-            if (p === winner) return@filter true
-            val pHost = BlockedSites.rootHost(Uri.parse(p.cand.url).host)
-            val durCompatible = winner.info.durationSec <= 0L || p.info.durationSec <= 0L ||
-                abs(winner.info.durationSec - p.info.durationSec) <= 8L
-            val sameStem = winnerStem.isNotEmpty() && stemKey(p.cand.url) == winnerStem
-            val sameKindFamily = p.cand.kind == winner.cand.kind && pHost == winnerHost
-            durCompatible && (sameStem || (sameKindFamily && winner.info.durationSec > 0L && abs(winner.info.durationSec - p.info.durationSec) <= 3L))
-        }
+        // Tiny tie-breakers only (log scale, so 1 hour vs 10 seconds is worth ~30 points, not thousands)
+        if (dur > 0L) score += Math.log(1.0 + dur) * 6.0
+        score += minOf(p.maxBytes / 1_000_000.0, 100.0) * 0.2
+        return ScoredProbe(p, score, matched)
+    }
 
-        val videoOpts = sameVideoProbes.flatMap { it.info.qualities }
-            .filter { !it.isAudioOnly }
+    private fun sameVideo(a: ScoredProbe, b: ScoredProbe): Boolean {
+        if (a === b) return true
+        val sa = stemKey(a.probe.cand.url)
+        val sb = stemKey(b.probe.cand.url)
+        if (sa.isNotEmpty() && sa == sb) return true
+        val da = a.probe.info.durationSec
+        val db = b.probe.info.durationSec
+        val hostA = BlockedSites.rootHost(Uri.parse(a.probe.cand.url).host)
+        val hostB = BlockedSites.rootHost(Uri.parse(b.probe.cand.url).host)
+        return da > 0L && db > 0L && abs(da - db) <= 1L &&
+            a.probe.cand.kind == b.probe.cand.kind && hostA == hostB &&
+            !a.probe.cand.inAdContext && !b.probe.cand.inAdContext
+    }
+
+    private fun mergeGroup(group: List<ScoredProbe>, pageUrl: String, title: String, thumb: String?, playerHeight: Int): FetchedVideoInfo {
+        val leader = group.first()
+        val allOpts = group.flatMap { it.probe.info.qualities }
+        val rawVideo = allOpts.filter { !it.isAudioOnly }
+        // Single-quality streams whose height is only a guess get the REAL decoded height from the player
+        val fixedVideo = if (playerHeight > 0 && rawVideo.size == 1 && (rawVideo[0].id == "hls_auto" || rawVideo[0].label == "MP4")) {
+            val h = Mp4BoxProbe.snapTier(playerHeight)
+            listOf(rawVideo[0].copy(height = h, label = Mp4BoxProbe.labelForHeight(h)))
+        } else rawVideo
+
+        val videoOpts = fixedVideo
             .sortedWith(
-                compareByDescending<VideoQualityOption> {
-                    if (it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH) 1 else 0
-                }.thenByDescending { it.height }
+                compareByDescending<VideoQualityOption> { if (it.kind == MediaStreamKind.HLS || it.kind == MediaStreamKind.DASH) 1 else 0 }
+                    .thenByDescending { it.height }
                     .thenByDescending { it.bitrateBps }
                     .thenByDescending { it.estimatedBytes }
             )
             .distinctBy { "${it.label}_${it.kind}" }
 
-        val bestAudio = sameVideoProbes.flatMap { it.info.qualities }.firstOrNull { it.isAudioOnly }
+        val bestAudio = allOpts.firstOrNull { it.isAudioOnly }
             ?: videoOpts.firstOrNull()?.let { top ->
                 VideoQualityOption(
                     id = "merged_audio",
@@ -488,19 +550,54 @@ class VideoExtractor(
                     cookies = top.cookies
                 )
             }
-
-        val finalQualities = if (bestAudio != null) videoOpts + bestAudio else videoOpts
-        val bestDur = sameVideoProbes.maxOfOrNull { it.info.durationSec } ?: winner.info.durationSec
-        val isLive = winner.info.isLive && finalQualities.none { !it.isAudioOnly && it.kind == MediaStreamKind.MP4 }
-
+        val qualities = if (bestAudio != null) videoOpts + bestAudio else videoOpts
+        val dur = group.maxOfOrNull { it.probe.info.durationSec } ?: leader.probe.info.durationSec
+        val isLive = leader.probe.info.isLive && qualities.none { !it.isAudioOnly && it.kind == MediaStreamKind.MP4 }
+        val tag = when {
+            leader.probe.cand.inAdContext -> "Looks like an ad"
+            leader.probe.cand.isPreviewLike || BlockedSites.isSoftPreviewHint(leader.probe.cand.url) -> "Preview / trailer"
+            else -> null
+        }
         return FetchedVideoInfo(
             pageUrl = pageUrl,
             title = title,
-            thumbnailUrl = thumbnailUrl,
-            durationSec = bestDur,
-            qualities = finalQualities,
-            isLive = isLive
+            thumbnailUrl = thumb,
+            durationSec = dur,
+            qualities = qualities,
+            isLive = isLive,
+            matchedPlayer = leader.matchedPlayer,
+            tag = tag
         )
+    }
+
+    /**
+     * Picks the real video and keeps everything else as selectable alternatives.
+     * Rules: (1) video LENGTH never rejects a candidate, (2) the <video> element that is actually playing
+     * (matched by URL or by real duration) wins, (3) ads / hover previews / trailers are ranked lower,
+     * never deleted, so a wrong guess is always one tap away from being fixed.
+     */
+    private fun buildBestMainVideoInfo(
+        probes: List<CandidateProbe>,
+        players: List<PlayerState>,
+        pageUrl: String,
+        title: String,
+        thumbnailUrl: String?
+    ): FetchedVideoInfo {
+        val mainPlayer = pickMainPlayer(players)
+        val scored = probes.map { scoreProbe(it, mainPlayer) }.sortedByDescending { it.score }
+
+        val groups = ArrayList<MutableList<ScoredProbe>>()
+        for (sp in scored) {
+            val home = groups.firstOrNull { g -> sameVideo(g.first(), sp) }
+            if (home != null) home.add(sp) else groups.add(mutableListOf(sp))
+        }
+
+        val playerHeight = mainPlayer?.heightPx ?: 0
+        val infos = groups.mapIndexed { idx, g ->
+            mergeGroup(g, pageUrl, title, thumbnailUrl, if (idx == 0) playerHeight else 0)
+        }
+        val main = infos.first()
+        return main.copy(alternatives = infos.drop(1).take(6))
     }
 
     private fun stemKey(url: String): String {
@@ -513,12 +610,11 @@ class VideoExtractor(
 
     private fun hasConfirmedMainStream(list: List<BackgroundWebSniffer.SniffedStream>): Boolean {
         return list.any { s ->
-            !s.isExtensionlessEndpoint &&
+            !BackgroundWebSniffer.isWeakContext(s) &&
                 !BlockedSites.isAdOrPreviewUrl(s.url) &&
                 !BlockedSites.isAdNetworkHost(s.url) &&
-                (s.kind == MediaStreamKind.HLS ||
-                    s.kind == MediaStreamKind.DASH ||
-                    s.durationSec > 45L)
+                (s.isMainPlayer || s.isPlaying ||
+                    (!s.isExtensionlessEndpoint && (s.kind == MediaStreamKind.HLS || s.kind == MediaStreamKind.DASH)))
         }
     }
 
@@ -613,7 +709,7 @@ class VideoExtractor(
             MediaStreamKind.HLS -> {
                 val text = fetchTextWithHeaders(url, headers) ?: return null
                 if (!text.trimStart().startsWith("#EXTM3U", ignoreCase = true)) return null
-                parseHlsWithMasterLookup(url, text, titleHint, headers)
+                parseHlsWithMasterLookup(url, text, titleHint, headers, hintHeight)
             }
             MediaStreamKind.DASH -> {
                 val xml = fetchTextWithHeaders(url, headers) ?: return null
@@ -685,7 +781,7 @@ class VideoExtractor(
                     textBody = if (resp.code == 206) fetchTextWithHeaders(actualUrl, headers) else String(bytes, Charsets.UTF_8)
                 }
                 ct.startsWith("video/") || looksLikeMp4OrWebmMagic(bytes) -> {
-                    if (totalSize == 0L || totalSize >= 200_000L) {
+                    if (totalSize == 0L || totalSize >= MIN_MEDIA_BYTES) {
                         resolvedKind = MediaStreamKind.MP4
                     }
                 }
@@ -696,7 +792,7 @@ class VideoExtractor(
             MediaStreamKind.HLS -> {
                 val txt = textBody ?: return null
                 if (!txt.trimStart().startsWith("#EXTM3U", true)) return null
-                parseHlsWithMasterLookup(actualUrl, txt, titleHint, headers)
+                parseHlsWithMasterLookup(actualUrl, txt, titleHint, headers, hintHeight)
             }
             MediaStreamKind.DASH -> {
                 val xml = textBody ?: return null
@@ -733,7 +829,8 @@ class VideoExtractor(
         playlistUrl: String,
         body: String,
         titleHint: String,
-        headers: RequestHeaders
+        headers: RequestHeaders,
+        hintHeight: Int = 0
     ): FetchedVideoInfo {
         if (HlsDashParser.isHlsMaster(body)) {
             return HlsDashParser.parseHlsMasterOrMedia(
@@ -743,7 +840,8 @@ class VideoExtractor(
                 referer = headers.referer,
                 origin = headers.origin,
                 userAgent = headers.userAgent,
-                cookies = headers.cookies
+                cookies = headers.cookies,
+                hintHeight = hintHeight
             )
         }
 
@@ -762,7 +860,8 @@ class VideoExtractor(
                     referer = headers.referer,
                     origin = headers.origin,
                     userAgent = headers.userAgent,
-                    cookies = headers.cookies
+                    cookies = headers.cookies,
+                    hintHeight = hintHeight
                 )
             }
         }
@@ -774,7 +873,8 @@ class VideoExtractor(
             referer = headers.referer,
             origin = headers.origin,
             userAgent = headers.userAgent,
-            cookies = headers.cookies
+            cookies = headers.cookies,
+            hintHeight = hintHeight
         )
     }
 
@@ -817,7 +917,7 @@ class VideoExtractor(
             val cr = resp.header("Content-Range").orEmpty()
             val crTotal = Regex("""/(\d+)\s*$""").find(cr)?.groupValues?.get(1)?.toLongOrNull()
             totalSize = crTotal ?: resp.header("Content-Length")?.toLongOrNull() ?: totalSize
-            if (totalSize in 1 until 200_000L) {
+            if (totalSize in 1 until MIN_MEDIA_BYTES) {
                 return@executeRawWithFallback
             }
 
@@ -886,7 +986,9 @@ class VideoExtractor(
                                         val cr = r.header("Content-Range").orEmpty()
                                         sibSize = Regex("""/(\d+)\s*$""").find(cr)?.groupValues?.get(1)?.toLongOrNull()
                                             ?: r.header("Content-Length")?.toLongOrNull() ?: 0L
-                                        if (sibSize == 0L || sibSize >= 200_000L) ok = true
+                                        val head = r.body?.bytes() ?: ByteArray(0)
+                                        // A real sibling tier must start with an MP4/WebM header (CDNs often answer 200 for any URL)
+                                        if ((sibSize == 0L || sibSize >= MIN_MEDIA_BYTES) && looksLikeMp4OrWebmMagic(head)) ok = true
                                     }
                                 }
                             }
